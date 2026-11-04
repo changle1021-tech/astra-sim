@@ -3,12 +3,26 @@
 #include "extern/memory_backend/analytical/AnalyticalMemory.hh"
 #include <json/json.hpp>
 
+#include "astra-sim/common/Logging.hh"
+// The syslog sink exports macros that collide with ns-3 log-level names.
+#ifdef LOG_DEBUG
+#undef LOG_DEBUG
+#endif
+#ifdef LOG_INFO
+#undef LOG_INFO
+#endif
 #include "entry.h"
+
 #include "ns3/applications-module.h"
 #include "ns3/core-module.h"
 #include "ns3/csma-module.h"
 #include "ns3/internet-module.h"
 #include "ns3/network-module.h"
+#include <algorithm>
+#include <cstdlib>
+#include <limits>
+#include <map>
+#include <stdexcept>
 #include <execinfo.h>
 #include <fstream>
 #include <iostream>
@@ -43,6 +57,27 @@ static std::string save_json_to_tmp(const json& j, const std::string& name) {
   }
   ofs << j.dump(2);
   return path;
+}
+
+
+static std::vector<int> parse_serving_ranks(const std::string& text, int count) {
+    std::vector<int> result;
+    std::size_t start = 0;
+    while (start < text.size()) {
+        const auto end = text.find(',', start);
+        const auto rank = std::stoi(text.substr(start, end - start));
+        if (rank < 0 || rank >= count ||
+            std::find(result.begin(), result.end(), rank) != result.end()) {
+            throw std::invalid_argument("Invalid or duplicated serving NPU rank");
+        }
+        result.push_back(rank);
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    if (!std::is_sorted(result.begin(), result.end())) {
+        throw std::invalid_argument("Serving controller ranks must be sorted");
+    }
+    return result;
 }
 
 
@@ -82,10 +117,13 @@ class NS3BackendCompletionTracker {
             }
         }
 
-        void check_all_ranks_finished() {
+        void check_all_ranks_finished(const vector<AstraSim::Sys*>& systems) {
+            // Completion notifications are sticky across serving iterations.
+            const bool finished = std::all_of(systems.begin(), systems.end(),
+                [](const AstraSim::Sys* sys) { return sys->workload->is_finished; });
             // check non exited system
             cout << "Checking Non-Exited Systems ..." << endl;
-            if (num_unfinished_ranks_ == 0){
+            if (finished){
                 cout << "---------------------------" << endl;
                 cout << "All Request Has Been Exited" << endl;
                 cout << "---------------------------" << endl;
@@ -97,7 +135,7 @@ class NS3BackendCompletionTracker {
             }
             Simulator::Stop();
             Simulator::Destroy();
-            exit(0);
+            exit(finished ? 0 : 1);
         }
 
     private:
@@ -234,6 +272,9 @@ string network_configuration;
 string memory_configuration;
 string comm_group_configuration = "empty";
 string logical_topology_configuration;
+string start_npu_ids;
+string end_npu_ids;
+long long host_dispatch_latency_ns = 0;
 string logging_configuration = "empty";
 int num_queues_per_dim = 1;
 double comm_scale = 1;
@@ -303,6 +344,9 @@ void parse_args(int argc, char* argv[]) {
     cmd.AddValue("rendezvous-protocol", "Whether to enable rendezvous protocol",
                  rendezvous_protocol);
 
+    cmd.AddValue("start-npu-ids", "Serving controller ranks", start_npu_ids);
+    cmd.AddValue("end-npu-ids", "Serving completion ranks", end_npu_ids);
+    cmd.AddValue("host-dispatch-latency-ns", "Measured host handoff latency per forward", host_dispatch_latency_ns);
     cmd.Parse(argc, argv);
 }
 
@@ -393,35 +437,160 @@ int main(int argc, char* argv[]) {
         systems[i]->workload->fire();
     }
 
-    // Run the simulation by triggering the ns3 event queue.
-    // Simulator::Run();
-    Simulator::PreRun();
-    bool exit = false;
-    while (!exit) {
-        if(Simulator::IsFinished()){
-            Simulator::Schedule(NanoSeconds(idle_ticks), [] {});
+    auto starts = parse_serving_ranks(start_npu_ids, num_npus);
+    auto ends = parse_serving_ranks(end_npu_ids, num_npus);
+    if (starts.empty()) {
+        for (int rank = 0; rank < num_npus; ++rank) starts.push_back(rank);
+    }
+    for (int rank : ends) {
+        if (std::find(starts.begin(), starts.end(), rank) != starts.end()) {
+            throw std::invalid_argument("Serving start/end rank sets overlap");
         }
-        Simulator::RunOneEvent();
-        for (int i = 0; i < num_npus; i++) {
-            if(systems[i]->workload->is_finished){
-                systems[i]->workload->report();
-                AstraSim::LoggerFactory::get_logger("workload")->info("Waiting");
-                string new_filename;
-                getline(cin, new_filename);
-                if (new_filename.compare("pass") == 0){ // if pass
-                    continue;
-                }
-                else if (new_filename.compare("exit") == 0){ // exit the simulator
-                    exit = true;
-                    break;
-                }
-                else{ // add new worklaod
-                    // cout << "Adding " << new_filename << endl;
-                    systems[i]->workload->addWorkload(new_filename);
-                }
+    }
+    if (host_dispatch_latency_ns < 0) throw std::invalid_argument("Negative host dispatch latency");
+    // Follow the analytical frontend: tail reports precede controller admission.
+    std::vector<std::vector<Sys*>> managed_systems(starts.size());
+    for (std::size_t i = 0; i < starts.size(); ++i) {
+        const int upper = i + 1 < starts.size() ? starts[i + 1] : num_npus;
+        for (int rank = starts[i] + 1; rank < upper; ++rank) {
+            if (std::find(ends.begin(), ends.end(), rank) == ends.end()) {
+                managed_systems[i].push_back(systems[rank]);
             }
         }
     }
-    completion_tracker->check_all_ranks_finished();
+    std::vector<std::vector<Sys*>> completion_groups(ends.size());
+    for (std::size_t i = 0; i < ends.size(); ++i) {
+        const int rank = ends[i];
+        const auto next_start = std::upper_bound(starts.begin(), starts.end(), rank);
+        if (next_start == starts.begin()) {
+            throw std::invalid_argument("Serving completion rank has no matching controller");
+        }
+        const int first = *(next_start - 1);
+        const int upper = next_start == starts.end() ? num_npus : *next_start;
+        for (int peer = first; peer < upper; ++peer) {
+            completion_groups[i].push_back(systems[peer]);
+        }
+    }
+    // A managed rank in a later iteration has completed the target even if
+    // it is still busy. Preserve PP lookahead while waiting for slower peers.
+    auto completed_iteration = [](const std::vector<Sys*>& group, uint32_t target) {
+        return std::all_of(group.begin(), group.end(), [target](const Sys* system) {
+            const auto* workload = system->workload;
+            return workload->iteration > target ||
+                   (workload->iteration == target && workload->is_finished);
+        });
+    };
+    std::vector<long long> pass_gen(num_npus, -1), pass_deadline(num_npus, 0),
+                           last_reported_iter(num_npus, -1);
+    long long state_gen = 0;
+    constexpr int kSuppressionBackstop = 1000;
+    int unasked_rounds = 0;
+    bool exit = false;
+    // Optional measured host handoff; the default follows analytical dispatch.
+    struct DispatchWindow { long long ready; int expected; int assigned; };
+    std::map<std::string, DispatchWindow> dispatch_windows;
+    auto dispatch_workload = [&](Workload* workload, const std::string& filename,
+                                 const std::vector<Sys*>& followers) {
+        if (host_dispatch_latency_ns == 0) {
+            workload->add_workload(filename, followers);
+            return;
+        }
+        const auto now = ns3::Simulator::Now().GetNanoSeconds();
+        auto it = dispatch_windows.find(filename);
+        if (it == dispatch_windows.end()) {
+            if (host_dispatch_latency_ns > std::numeric_limits<long long>::max() - now) {
+                throw std::overflow_error("Host dispatch exceeds ns-3 clock range");
+            }
+            int expected = 0;
+            for (int peer = 0; peer < num_npus; ++peer) {
+                if (std::ifstream(filename + "." + std::to_string(peer) + ".et").good()) ++expected;
+            }
+            if (expected == 0) throw std::runtime_error("No rank graphs for host dispatch");
+            it = dispatch_windows.emplace(filename, DispatchWindow{
+                now + host_dispatch_latency_ns, expected, 0}).first;
+        }
+        const auto delay = std::max(0LL, it->second.ready - now);
+        it->second.assigned += 1 + followers.size();
+        if (it->second.assigned > it->second.expected) {
+            throw std::runtime_error("Duplicate rank assignment during host dispatch");
+        }
+        if (it->second.assigned == it->second.expected) dispatch_windows.erase(it);
+        if (delay == 0) workload->add_workload(filename, followers);
+        else {
+            // Shared rank files describe one forward: charge its host
+            // handoff once, even when the completion rank is polled later.
+            workload->is_sleep = true;
+            workload->is_finished = false;
+            ns3::Simulator::Schedule(ns3::NanoSeconds(delay), [workload, filename, followers] {
+                workload->is_sleep = false;
+                workload->is_finished = true;
+                workload->add_workload(filename, followers);
+            });
+        }
+    };
+    auto clear_suppression = [&]() { std::fill(pass_gen.begin(), pass_gen.end(), -1); };
+    auto ask = [&](int rank, const std::vector<Sys*>& followers) {
+        auto* workload = systems[rank]->workload;
+        const auto now = ns3::Simulator::Now().GetNanoSeconds();
+        const bool eligible = pass_gen[rank] < 0 || pass_gen[rank] != state_gen ||
+                              (pass_deadline[rank] > 0 && now >= pass_deadline[rank]);
+        if (workload->is_sleep || !workload->is_finished || !eligible) return false;
+        if (static_cast<long long>(workload->iteration) != last_reported_iter[rank]) {
+            last_reported_iter[rank] = workload->iteration;
+            ++state_gen;
+        }
+        workload->report();
+        LoggerFactory::get_logger("workload")->info("Waiting");
+        std::string reply;
+        if (!std::getline(std::cin, reply)) {
+            throw std::runtime_error("Serving frontend closed its input pipe");
+        }
+        if (reply == "pass" || reply.rfind("pass ", 0) == 0) {
+            const auto deadline = reply.size() > 5 ? std::stoll(reply.substr(5)) : 0;
+            if (deadline < 0) ++state_gen;
+            pass_gen[rank] = state_gen;
+            pass_deadline[rank] = std::max(0LL, deadline);
+            if (deadline > now) {
+                // RDMA maintenance events must not skip a known arrival.
+                ns3::Simulator::Schedule(ns3::NanoSeconds(deadline - now), [] {});
+            }
+        } else {
+            ++state_gen;
+            pass_gen[rank] = -1;
+            if (reply == "exit") exit = true;
+            else if (reply == "done") workload->is_sleep = true;
+            else dispatch_workload(workload, reply, followers);
+        }
+        return true;
+    };
+    ns3::Simulator::PreRun();
+    while (!exit) {
+        if (ns3::Simulator::IsFinished()) {
+            ns3::Simulator::Schedule(ns3::NanoSeconds(1000000), [] {});
+            clear_suppression();
+        }
+        ns3::Simulator::RunOneEvent();
+        bool asked = false;
+        for (std::size_t i = 0; i < ends.size(); ++i) {
+            const int rank = ends[i];
+            const auto* workload = systems[rank]->workload;
+            if (!workload->is_sleep && workload->is_finished &&
+                completed_iteration(completion_groups[i], workload->iteration)) {
+                asked = ask(rank, {}) || asked;
+            }
+            if (exit) break;
+        }
+        if (exit) break;
+        for (std::size_t i = 0; i < starts.size(); ++i) {
+            asked = ask(starts[i], managed_systems[i]) || asked;
+            if (exit) break;
+        }
+        if (asked) unasked_rounds = 0;
+        else if (++unasked_rounds >= kSuppressionBackstop) {
+            unasked_rounds = 0;
+            clear_suppression();
+        }
+    }
+    completion_tracker->check_all_ranks_finished(systems);
     return 0;
 }
