@@ -12,7 +12,7 @@
 #undef LOG_INFO
 #endif
 #include "entry.h"
-
+#include "astra-sim/network_frontend/ns3/NetworkMonitor.hh"
 #include "ns3/applications-module.h"
 #include "ns3/core-module.h"
 #include "ns3/csma-module.h"
@@ -431,6 +431,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "Fail to setup ns3 simulation." << std::endl;
         return -1;
     }
+    Ns3NetworkMonitor monitor(network_configuration, n);
 
     // Tell workload layer to schedule first events.
     for (int i = 0; i < num_npus; i++) {
@@ -570,6 +571,7 @@ int main(int argc, char* argv[]) {
             clear_suppression();
         }
         ns3::Simulator::RunOneEvent();
+        monitor.Sample();
         bool asked = false;
         for (std::size_t i = 0; i < ends.size(); ++i) {
             const int rank = ends[i];
@@ -591,6 +593,7 @@ int main(int argc, char* argv[]) {
             clear_suppression();
         }
     }
+    monitor.Finish();
     completion_tracker->check_all_ranks_finished(systems);
     return 0;
 }
