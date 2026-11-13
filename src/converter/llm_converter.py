@@ -191,6 +191,8 @@ class LLMConverter:
                 header[fields[i][:-1]] = fields[i + 1]
 
         num_npu_group = int(header.get("model_parallel_NPU_group", 0))
+        transfer_str = header.get("pp_transfer_sizes", "")
+        stage_transfer_sizes = [int(n) for n in transfer_str.split(",")] if transfer_str else None
         boundary_str = header.get("pp_stage_boundaries", "")
         stage_boundaries = (
             [int(b) for b in boundary_str.split(",")] if boundary_str else []
@@ -200,11 +202,11 @@ class LLMConverter:
         if execution_type in ("COLOCATED", "DECODE"):
             if num_npu_group <= 0:
                 raise ValueError(f"model_parallel_NPU_group <= 0")
-            self.convert_common(None, num_layers, num_npu_group, stage_boundaries)
+            self.convert_common(None, num_layers, num_npu_group, stage_boundaries, stage_transfer_sizes)
         elif execution_type == "PREFILL":
             if num_npu_group <= 0:
                 raise ValueError(f"model_parallel_NPU_group <= 0")
-            self.convert_prefill(None, num_layers, num_npu_group, stage_boundaries)
+            self.convert_prefill(None, num_layers, num_npu_group, stage_boundaries, stage_transfer_sizes)
         elif execution_type == "EVENT":
             self.convert_event(None, num_layers)
         else:
@@ -402,7 +404,7 @@ class LLMConverter:
         return [(edges[i], edges[i + 1]) for i in range(num_npu_group)]
 
     def convert_common(self, f: TextIOWrapper, num_layers: int, num_npu_group: int,
-                       stage_boundaries: List[int] = None):
+                       stage_boundaries: List[int] = None, stage_transfer_sizes: List[int] = None):
         layers: list[Layer] = self.get_layers(f)
 
         # vllm: check eviction or load
@@ -439,6 +441,10 @@ class LLMConverter:
             use_comm = True
         stage_edges = self.get_stage_edges(num_layers, num_npu_group,
                                            stage_boundaries or [])
+        if stage_transfer_sizes is not None and (
+                len(stage_transfer_sizes) != num_npu_group - 1
+                or any(size <= 0 for size in stage_transfer_sizes)):
+            raise ValueError("pp_transfer_sizes must name a positive payload for every pipeline boundary")
 
         for npu_group in range(num_npu_group):
             for npu_offset in range(npus_per_group):
@@ -471,7 +477,7 @@ class LLMConverter:
                                 is_send=False,
                                 layer_name=layers[layer_start-1].name,
                                 comm_type=layers[layer_start-1].comm_type,
-                                comm_size=layers[layer_start-1].output_memory_size,
+                                comm_size=(stage_transfer_sizes[npu_group - 1] if stage_transfer_sizes else layers[layer_start-1].output_memory_size),
                                 comm_src=npu_id - npus_per_group,
                                 comm_dst=npu_id
                             )
@@ -482,7 +488,7 @@ class LLMConverter:
                                 is_send=False,
                                 layer_name=layers[layer_start].name,
                                 comm_type=layers[layer_start].comm_type,
-                                comm_size=layers[layer_start].input_memory_size,
+                                comm_size=(stage_transfer_sizes[npu_group - 1] if stage_transfer_sizes else layers[layer_start].input_memory_size),
                                 comm_src=npu_id - npus_per_group,
                                 comm_dst=npu_id
                             )
@@ -710,7 +716,7 @@ class LLMConverter:
                                 is_send=True,
                                 layer_name=layers[layer_end].name,
                                 comm_type=layers[layer_end].comm_type,
-                                comm_size=layers[layer_end].input_memory_size,
+                                comm_size=(stage_transfer_sizes[npu_group] if stage_transfer_sizes else layers[layer_end].input_memory_size),
                                 comm_src=npu_id,
                                 comm_dst=npu_id + npus_per_group
                             )
@@ -719,7 +725,7 @@ class LLMConverter:
                                 is_send=True,
                                 layer_name=layers[layer_end - 1].name,
                                 comm_type=layers[layer_end - 1].comm_type,
-                                comm_size=layers[layer_end - 1].output_memory_size,
+                                comm_size=(stage_transfer_sizes[npu_group] if stage_transfer_sizes else layers[layer_end - 1].output_memory_size),
                                 comm_src=npu_id,
                                 comm_dst=npu_id + npus_per_group
                             )
@@ -737,7 +743,7 @@ class LLMConverter:
                         encode_message(g, send_output_node)
     
     def convert_prefill(self, f: TextIOWrapper, num_layers: int, num_npu_group: int,
-                        stage_boundaries: List[int] = None):
+                        stage_boundaries: List[int] = None, stage_transfer_sizes: List[int] = None):
         layers: list[Layer] = self.get_layers(f)
         # There will be no pim operation in prefill (PIM cannot perform GEMM)
 
@@ -775,6 +781,10 @@ class LLMConverter:
             use_comm = True
         stage_edges = self.get_stage_edges(num_layers, num_npu_group,
                                            stage_boundaries or [])
+        if stage_transfer_sizes is not None and (
+                len(stage_transfer_sizes) != num_npu_group - 1
+                or any(size <= 0 for size in stage_transfer_sizes)):
+            raise ValueError("pp_transfer_sizes must name a positive payload for every pipeline boundary")
 
         for npu_group in range(num_npu_group):
             for npu_offset in range(npus_per_group):
@@ -809,7 +819,7 @@ class LLMConverter:
                                 is_send=False,
                                 layer_name=layers[layer_start-1].name,
                                 comm_type=layers[layer_start-1].comm_type,
-                                comm_size=layers[layer_start-1].output_memory_size,
+                                comm_size=(stage_transfer_sizes[npu_group - 1] if stage_transfer_sizes else layers[layer_start-1].output_memory_size),
                                 comm_src=npu_id - npus_per_group,
                                 comm_dst=npu_id
                             )
@@ -820,7 +830,7 @@ class LLMConverter:
                                 is_send=False,
                                 layer_name=layers[layer_start].name,
                                 comm_type=layers[layer_start].comm_type,
-                                comm_size=layers[layer_start].input_memory_size,
+                                comm_size=(stage_transfer_sizes[npu_group - 1] if stage_transfer_sizes else layers[layer_start].input_memory_size),
                                 comm_src=npu_id - npus_per_group,
                                 comm_dst=npu_id
                             )
@@ -990,7 +1000,7 @@ class LLMConverter:
                                 is_send=True,
                                 layer_name=layers[layer_end].name,
                                 comm_type=layers[layer_end].comm_type,
-                                comm_size=layers[layer_end].input_memory_size,
+                                comm_size=(stage_transfer_sizes[npu_group] if stage_transfer_sizes else layers[layer_end].input_memory_size),
                                 comm_src=npu_id,
                                 comm_dst=npu_id + npus_per_group
                             )
@@ -999,7 +1009,7 @@ class LLMConverter:
                                 is_send=True,
                                 layer_name=layers[layer_end - 1].name,
                                 comm_type=layers[layer_end - 1].comm_type,
-                                comm_size=layers[layer_end - 1].output_memory_size,
+                                comm_size=(stage_transfer_sizes[npu_group] if stage_transfer_sizes else layers[layer_end - 1].output_memory_size),
                                 comm_src=npu_id,
                                 comm_dst=npu_id + npus_per_group
                             )
@@ -1039,6 +1049,8 @@ class LLMConverter:
                     header[fields[i][:-1]] = fields[i + 1]
 
             num_npu_group = int(header.get("model_parallel_NPU_group", 0))
+            transfer_str = header.get("pp_transfer_sizes", "")
+            stage_transfer_sizes = [int(n) for n in transfer_str.split(",")] if transfer_str else None
             boundary_str = header.get("pp_stage_boundaries", "")
             stage_boundaries = (
                 [int(b) for b in boundary_str.split(",")] if boundary_str else []
@@ -1052,15 +1064,15 @@ class LLMConverter:
             if execution_type == "COLOCATED":
                 if num_npu_group <= 0:
                     raise ValueError(f"model_parallel_NPU_group <= 0")
-                self.convert_common(f, num_layers, num_npu_group, stage_boundaries)
+                self.convert_common(f, num_layers, num_npu_group, stage_boundaries, stage_transfer_sizes)
             elif execution_type == "PREFILL":
                 if num_npu_group <= 0:
                     raise ValueError(f"model_parallel_NPU_group <= 0")
-                self.convert_prefill(f, num_layers, num_npu_group, stage_boundaries)
+                self.convert_prefill(f, num_layers, num_npu_group, stage_boundaries, stage_transfer_sizes)
             elif execution_type == "DECODE":
                 if num_npu_group <= 0:
                     raise ValueError(f"model_parallel_NPU_group <= 0")
-                self.convert_common(f, num_layers, num_npu_group, stage_boundaries)
+                self.convert_common(f, num_layers, num_npu_group, stage_boundaries, stage_transfer_sizes)
             elif execution_type == "EVENT":
                 self.convert_event(f, num_layers)
             else:

@@ -21,6 +21,14 @@ are not merged into a synthetic tensor or assumed to share a kernel startup.
 Reinstall this package after changing the converter; simulator environments
 normally import its installed copy rather than this source tree.
 
+### Explicit pipeline transfer sizes
+
+LLMServingSim traces may declare `pp_transfer_sizes` in the header: one positive
+byte count per pipeline boundary. COLOCATED and PREFILL conversion use these
+sizes for stage sends and receives, including models whose handoff contains
+residual or recurrent metadata beyond the final layer output. When omitted,
+the converter retains its existing layer input/output size rules.
+
 Check out [`USER_GUIDE`](USER_GUIDE.md) for details.
 
 ## License
