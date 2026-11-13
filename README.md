@@ -84,6 +84,13 @@ that ordering between routing, dispatch, experts, combine and finalization.
 Update and reinstall the converter together with the frontend; the logical
 collectives remain analytical tasks, not a model of NCCL grouped kernel launches.
 
+## Explicit pipeline payloads
+
+The bundled Chakra converter accepts explicit per-boundary transfer sizes for
+LLMServingSim models such as GLM-5.3-Flash, whose mHC handoff includes residual
+streams and mixing metadata. Reinstall the converter after updating this
+submodule; traces without explicit sizes retain their existing transfer rules.
+
 ## Contact Us
 
 For any questions about using ASTRA-sim, you can email the ASTRA-sim User Mailing List: astrasim-users@googlegroups.com
