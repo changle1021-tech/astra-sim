@@ -19,6 +19,7 @@
 #include "ns3/internet-module.h"
 #include "ns3/network-module.h"
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <limits>
 #include <map>
@@ -213,51 +214,7 @@ class ASTRASimNetwork : public AstraSim::AstraNetworkAPI {
                          AstraSim::sim_request* request,
                          void (*msg_handler)(void* fun_arg),
                          void* fun_arg) {
-        int dst_id = rank;
-        MsgEvent recv_event =
-            MsgEvent(src_id, dst_id, 1, message_size, fun_arg, msg_handler);
-        MsgEventKey recv_event_key =
-            make_pair(tag, make_pair(recv_event.src_id, recv_event.dst_id));
-
-        if (received_msg_standby_hash.find(recv_event_key) !=
-            received_msg_standby_hash.end()) {
-            // 1) ns3 has already received some message before sim_recv is
-            // called.
-            int received_msg_bytes = received_msg_standby_hash[recv_event_key];
-            if (received_msg_bytes == message_size) {
-                // 1-1) The received message size is same as what we expect.
-                // Exit.
-                received_msg_standby_hash.erase(recv_event_key);
-                recv_event.callHandler();
-            } else if (received_msg_bytes > message_size) {
-                // 1-2) The node received more than expected.
-                // Do trigger the callback handler for this message, but wait
-                // for Sys layer to call sim_recv for more messages.
-                received_msg_standby_hash[recv_event_key] =
-                    received_msg_bytes - message_size;
-                recv_event.callHandler();
-            } else {
-                // 1-3) The node received less than what we expected.
-                // Reduce the number of bytes we are waiting to receive.
-                received_msg_standby_hash.erase(recv_event_key);
-                recv_event.remaining_msg_bytes -= received_msg_bytes;
-                sim_recv_waiting_hash[recv_event_key] = recv_event;
-            }
-        } else {
-            // 2) ns3 has not yet received anything.
-            if (sim_recv_waiting_hash.find(recv_event_key) ==
-                sim_recv_waiting_hash.end()) {
-                // 2-1) We have not been expecting anything.
-                sim_recv_waiting_hash[recv_event_key] = recv_event;
-            } else {
-                // 2-2) We have already been expecting something.
-                // Increment the number of bytes we are waiting to receive.
-                int expecting_msg_bytes =
-                    sim_recv_waiting_hash[recv_event_key].remaining_msg_bytes;
-                recv_event.remaining_msg_bytes += expecting_msg_bytes;
-                sim_recv_waiting_hash[recv_event_key] = recv_event;
-            }
-        }
+        receive_flow(src_id, rank, message_size, msg_handler, fun_arg, tag);
         return 0;
     }
 
@@ -316,6 +273,28 @@ void read_logical_topo_config(string network_configuration,
     queues_per_dim = vector<int>(logical_dims.size(), num_queues_per_dim);
 }
 
+bool set_pxn_mode(const string& value) {
+    if (value == "off")
+        pxn_mode = PxnMode::Off;
+    else if (value == "sender")
+        pxn_mode = PxnMode::Sender;
+    else if (value == "receiver")
+        pxn_mode = PxnMode::Receiver;
+    else
+        return false;
+    return true;
+}
+
+bool set_pxn_chunk(const string& value) {
+    uint64_t size;
+    const auto end = value.data() + value.size();
+    const auto [parsed, error] = from_chars(value.data(), end, size);
+    if (error != errc{} || parsed != end || size == 0)
+        return false;
+    pxn_chunk_bytes = size;
+    return true;
+}
+
 // Read command line arguments.
 void parse_args(int argc, char* argv[]) {
     CommandLine cmd;
@@ -325,6 +304,16 @@ void parse_args(int argc, char* argv[]) {
                  system_configuration);
     cmd.AddValue("network-configuration", "Network configuration file",
                  network_configuration);
+    cmd.AddValue("dump-routes", "Write the initial tiered routing tables to a file",
+                 dump_routes_file);
+    cmd.AddValue("route-policy", "JSON policy for cross-pool tier selection",
+                 route_policy_file);
+    cmd.AddValue("max-subflows", "Maximum subflows per send (1 by default, 0 for all interfaces)",
+                 max_subflows);
+    cmd.AddValue("pxn", "Cross-rail forwarding mode (off, sender, receiver; default: off)",
+                 MakeCallback(&set_pxn_mode));
+    cmd.AddValue("pxn-chunk", "Positive chunk size in bytes (default: 131072)",
+                 MakeCallback(&set_pxn_chunk));
     cmd.AddValue("memory-configuration", "Memory configuration file",
                  memory_configuration);
     cmd.AddValue("comm-group-configuration",
@@ -594,6 +583,11 @@ int main(int argc, char* argv[]) {
         }
     }
     monitor.Finish();
+    if (pxn_mode != PxnMode::Off) {
+        cout << "PXN " << (pxn_mode == PxnMode::Sender ? "sender" : "receiver")
+             << " pxn_forwarded=" << pxn_forwarded
+             << " pxn_direct=" << pxn_direct << '\n';
+    }
     completion_tracker->check_all_ranks_finished(systems);
     return 0;
 }

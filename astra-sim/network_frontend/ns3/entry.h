@@ -5,22 +5,25 @@
 #include "ns3/applications-module.h"
 #include "ns3/core-module.h"
 #include "ns3/error-model.h"
-#include "ns3/global-route-manager.h"
 #include "ns3/internet-module.h"
 #include "ns3/ipv4-static-routing-helper.h"
 #include "ns3/packet.h"
 #include "ns3/point-to-point-helper.h"
 #include "ns3/qbb-helper.h"
+#include <cinttypes>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <ns3/integer.h>
 #include <ns3/rdma-client-helper.h>
 #include <ns3/rdma-client.h>
 #include <ns3/rdma-driver.h>
 #include <ns3/rdma.h>
 #include <ns3/sim-setting.h>
 #include <ns3/switch-node.h>
+#include <queue>
 #include <time.h>
-#include <unordered_map>
+#include <tuple>
 
 using namespace ns3;
 using namespace std;
@@ -34,228 +37,318 @@ using namespace std;
  * handlers. Refer to below comments for further detail.
  */
 
-// MsgEvent represents a single send or receive event, issued by the system
-// layer. The system layer will wait for the ns3 backend to simulate the event
-// finishing (i.e. node 0 finishes sending message, or node 1 finishes receiving
-// the message) The callback handler 'msg_handler' signals the System layer that
-// the event has finished in ns3.
-class MsgEvent {
-public:
-  int src_id;
-  int dst_id;
-  int type;
-  // Indicates the number of bytes remaining to be sent or received.
-  // Initialized with the original size of the message, and
-  // incremented/decremented depending on how many bytes were sent/received.
-  // Eventually, this value will reach 0 when the event has completed.
-  int remaining_msg_bytes;
+// A pending receive or aggregate send callback from the System layer.
+struct MsgEvent {
+  uint64_t remaining_msg_bytes;
   void *fun_arg;
-  void (*msg_handler)(void *fun_arg);
+  void (*msg_handler)(void *);
 
-  MsgEvent(int _src_id, int _dst_id, int _type, int _remaining_msg_bytes,
-           void *_fun_arg, void (*_msg_handler)(void *fun_arg))
-      : src_id(_src_id), dst_id(_dst_id), type(_type),
-        remaining_msg_bytes(_remaining_msg_bytes), fun_arg(_fun_arg),
-        msg_handler(_msg_handler) {}
-
-  // Default constructor to prevent compile errors. When looking up MsgEvents
-  // from maps such as sim_send_waiting_hash, we should always check that a MsgEvent exists
-  // for the given key. (i.e. this default constructor should not be called in
-  // runtime.)
-  MsgEvent()
-      : src_id(0), dst_id(0), type(0), remaining_msg_bytes(0), fun_arg(nullptr),
-        msg_handler(nullptr) {}
-
-  // CallHandler will call the callback handler associated with this MsgEvent.
-  void callHandler() {
-    msg_handler(fun_arg);
-    return;
-  }
+  void callHandler() const { msg_handler(fun_arg); }
 };
 
-// MsgEventKey is a key to uniquely identify each MsgEvent.
-//  - Pair <Tag, Pair <src_id, dst_id>>
-typedef pair<int, pair<int, int>> MsgEventKey;
+struct PendingSend {
+  MsgEvent event;
+  size_t remaining_subflows;
+  int tag;
+};
 
-// The ns3 RdmaClient structure cannot hold the 'tag' information, which is a
-// Astra-sim specific implementation. We use a mapping with the source port
-// number (another unique value) to hold tag information.
-//   - key: Pair <port_id, Pair <src_id, dst_id>>
-//   - value: tag
-// TODO: It seems we *can* obtain the tag through q->GetTag() at qp_finish.
-// Verify & Simplify.
-map<pair<int, pair<int, int>>, int> sender_src_port_map;
+using MsgEventKey = pair<int, pair<int, int>>; // tag, (src, dst)
+using SubflowKey = tuple<uint16_t, int, int>; // source port, src, dst
 
-// NodeHash is used to count how many bytes were sent/received by this node.
-// Refer to sim_finish().
-//   - key: Pair <node_id, send/receive>. Where 'send/receive' indicates if the
-//   value is for send or receive
-//   - value: Number of bytes this node has sent (if send/receive is 0) and
-//   received (if send/receive is 1)
-map<pair<int, int>, int> node_to_bytes_sent_map;
+enum class PxnMode { Off, Sender, Receiver };
+PxnMode pxn_mode = PxnMode::Off;
+uint64_t pxn_chunk_bytes = 128 * 1024;
+uint64_t pxn_forwarded = 0, pxn_direct = 0;
 
-// SentHash stores a MsgEvent for sim_send events and its callback handler.
-//   - key: A pair of <MsgEventKey, port_id>. 
-//          A single collective phase can be split into multiple sim_send messages, which all have the same MsgEventKey. 
-//          TODO: Adding port_id as key is a hacky solution. The real solution would be to split this map, similar to sim_recv_waiting_hash and received_msg_standby_hash.
-//   - value: A MsgEvent instance that indicates that Sys layer is waiting for a
-//   send event to finish
-map<pair<MsgEventKey, int>, MsgEvent> sim_send_waiting_hash;
+struct PxnHost {
+  int server = -1;
+  int rail = -1;
+};
 
-// While ns3 cannot send packets before System layer calls sim_send, it
-// is possible for ns3 to simulate Incoming messages before System layer calls
-// sim_recv to 'reap' the messages. Therefore, we maintain two maps:
-//   - sim_recv_waiting_hash holds messages where sim_recv has been called but ns3 has
-//   not yet simulated the message arriving,
-//   - received_msg_standby_hash holds messages which ns3 has simulated the arrival, but sim_recv
-//   has not yet been called.
+vector<PxnHost> pxn_hosts;
+map<pair<int, int>, vector<int>> pxn_peers; // (server, rail), ordered by host ID
 
-//   - key: A MsgEventKey isntance.
-//   - value: A MsgEvent instance that indicates that Sys layer is waiting for a
-//   receive event to finish
-map<MsgEventKey, MsgEvent> sim_recv_waiting_hash;
+constexpr int nvlink_tier = static_cast<int>(LinkClass::Nvlink);
 
-//   - key: A MsgEventKey isntance.
-//   - value: The number of bytes that ns3 has simulated completed, but the
-//   System layer has not yet called sim_recv
-map<MsgEventKey, int> received_msg_standby_hash;
-
-// send_flow commands the ns3 simulator to schedule a RDMA message to be sent
-// between two pair of nodes. send_flow is triggered by sim_send.
-void send_flow(int src_id, int dst, int maxPacketCount,
-               void (*msg_handler)(void *fun_arg), void *fun_arg, int tag) {
-  // Get a new port number.
-  uint32_t port = portNumber[src_id][dst]++;
-  sender_src_port_map[make_pair(port, make_pair(src_id, dst))] = tag;
-  int pg = 3, dport = 100;
-  flow_input.idx++;
-
-  // Create a MsgEvent instance and register callback function.
-  MsgEvent send_event =
-      MsgEvent(src_id, dst, 0, maxPacketCount, fun_arg, msg_handler);
-  pair<MsgEventKey, int> send_event_key =
-      make_pair(make_pair(tag, make_pair(send_event.src_id, send_event.dst_id)),port) ;
-  sim_send_waiting_hash[send_event_key] = send_event;
-
-  // Create a queue pair and schedule within the ns3 simulator.
-  RdmaClientHelper clientHelper(
-      pg, serverAddress[src_id], serverAddress[dst], port, dport,
-      maxPacketCount,
-      has_win ? (global_t == 1 ? maxBdp : pairBdp[n.Get(src_id)][n.Get(dst)])
-              : 0,
-      global_t == 1 ? maxRtt : pairRtt[src_id][dst], msg_handler, fun_arg, tag,
-      src_id, dst);
-  ApplicationContainer appCon = clientHelper.Install(n.Get(src_id));
-  appCon.Start(Time(0));
-}
-
-// notify_receiver_receive_data looks at whether the System layer has issued
-// sim_recv for this message. If the system layer is waiting for this message,
-// call the callback handler for the MsgEvent. If the system layer is not *yet*
-// waiting for this message, register that this message has arrived,
-// so that the system layer can later call the callback handler when sim_recv
-// is called.
-void notify_receiver_receive_data(int src_id, int dst_id, int message_size,
-                                  int tag) {
-
-  MsgEventKey recv_expect_event_key = make_pair(tag, make_pair(src_id, dst_id));
-
-  if (sim_recv_waiting_hash.find(recv_expect_event_key) != sim_recv_waiting_hash.end()) {
-    // The Sys object is waiting for packets to arrive.
-    MsgEvent recv_expect_event = sim_recv_waiting_hash[recv_expect_event_key];
-    if (message_size == recv_expect_event.remaining_msg_bytes) {
-      // We received exactly the amount of data what Sys object was expecting.
-      sim_recv_waiting_hash.erase(recv_expect_event_key);
-      recv_expect_event.callHandler();
-    } else if (message_size > recv_expect_event.remaining_msg_bytes) {
-      // We received more packets than the Sys object is expecting.
-      // Place task in received_msg_standby_hash and wait for Sys object to issue more sim_recv
-      // calls. Call callback handler for the amount Sys object was waiting for.
-      received_msg_standby_hash[recv_expect_event_key] =
-          message_size - recv_expect_event.remaining_msg_bytes;
-      sim_recv_waiting_hash.erase(recv_expect_event_key);
-      recv_expect_event.callHandler();
-    } else {
-      // There are still packets to arrive.
-      // Reduce the number of packets we are waiting for. Do not call callback
-      // handler.
-      recv_expect_event.remaining_msg_bytes -= message_size;
-      sim_recv_waiting_hash[recv_expect_event_key] = recv_expect_event;
-    }
-  } else {
-    // The Sys object is not yet waiting for packets to arrive.
-    if (received_msg_standby_hash.find(recv_expect_event_key) == received_msg_standby_hash.end()) {
-      // Place task in received_msg_standby_hash and wait for Sys object to issue more sim_recv
-      // calls.
-      received_msg_standby_hash[recv_expect_event_key] = message_size;
-    } else {
-      // Sys object is still waiting. Add number of bytes we are waiting for.
-      received_msg_standby_hash[recv_expect_event_key] += message_size;
+void setup_pxn_hosts() {
+  pxn_hosts.assign(n.GetN(), PxnHost{});
+  pxn_peers.clear();
+  for (uint32_t id = 0; id < n.GetN(); ++id) {
+    if (n.Get(id)->GetNodeType() != 0 || pxn_hosts[id].server != -1)
+      continue;
+    // Follow the selected NVLink host routes to find this component.
+    vector<uint32_t> component{id};
+    pxn_hosts[id].server = id;
+    for (size_t i = 0; i < component.size(); ++i) {
+      const auto table = routes.find(n.Get(component[i]));
+      if (table == routes.end())
+        continue;
+      for (const auto &[peer, route] : table->second) {
+        auto &host = pxn_hosts[peer->GetId()];
+        if (route.tier == nvlink_tier && host.server == -1) {
+          host.server = id;
+          component.push_back(peer->GetId());
+        }
+      }
     }
   }
 
-  // Add to the number of total bytes received.
-  if (node_to_bytes_sent_map.find(make_pair(dst_id, 1)) == node_to_bytes_sent_map.end()) {
-    node_to_bytes_sent_map[make_pair(dst_id, 1)] = message_size;
-  } else {
-    node_to_bytes_sent_map[make_pair(dst_id, 1)] += message_size;
+  for (uint32_t id = 0; id < n.GetN(); ++id) {
+    auto &host = pxn_hosts[id];
+    const auto neighbors = nbr2if.find(n.Get(id));
+    if (host.server == -1 || neighbors == nbr2if.end())
+      continue;
+    size_t rdma_links = 0;
+    for (const auto &[peer, link] : neighbors->second) {
+      if (link.linkClass != LinkClass::Rdma)
+        continue;
+      ++rdma_links;
+      if (peer->GetNodeType() == 1)
+        host.rail = peer->GetId();
+    }
+    if (rdma_links == 1 && host.rail != -1)
+      pxn_peers[{host.server, host.rail}].push_back(id);
+    else
+      host.rail = -1;
   }
 }
 
-void notify_sender_sending_finished(int src_id, int dst_id, int message_size,
-                                    int tag, int src_port) {
-  // Lookup the send_event registered at send_flow().
-  pair<MsgEventKey, int> send_event_key = make_pair(make_pair(tag, make_pair(src_id, dst_id)), src_port);
-  if (sim_send_waiting_hash.find(send_event_key) == sim_send_waiting_hash.end()) {
-    cerr << "Cannot find send_event in sent_hash. Something is wrong."
-         << "tag, src_id, dst_id: " << tag << " " << src_id << " " << dst_id
-         << "\n";
-    exit(1);
+bool routes_via(int src, int dst, int tier) {
+  const auto table = routes.find(n.Get(src));
+  if (table == routes.end())
+    return false;
+  const auto route = table->second.find(n.Get(dst));
+  return route != table->second.end() && route->second.tier == tier;
+}
+
+int pxn_proxy(int src, int dst) {
+  const auto &source = pxn_hosts.at(src), &destination = pxn_hosts.at(dst);
+  if (source.rail == -1 || destination.rail == -1 ||
+      source.rail == destination.rail || !routes_via(src, dst, rdmaTier))
+    return -1;
+
+  const bool sender = pxn_mode == PxnMode::Sender;
+  const auto peers = pxn_peers.find(sender ? make_pair(source.server, destination.rail)
+                                           : make_pair(destination.server, source.rail));
+  if (peers == pxn_peers.end())
+    return -1;
+  for (const int peer : peers->second) {
+    if (peer != src && peer != dst &&
+        routes_via(src, peer, sender ? nvlink_tier : rdmaTier) &&
+        routes_via(peer, dst, sender ? rdmaTier : nvlink_tier))
+      return peer;
+  }
+  return -1;
+}
+
+struct PxnMessage {
+  int src, proxy, dst, tag;
+  MsgEvent send_event;
+  uint64_t unissued_bytes;
+  size_t active_chunks = 0;
+  bool launch_scheduled = false;
+};
+
+struct PxnChunk {
+  // The shared message instance identifies the send across both legs.
+  shared_ptr<PxnMessage> message;
+  bool first_leg;
+};
+
+uint32_t max_subflows = 1;
+uint64_t next_message_id = 0;
+map<uint64_t, PendingSend> pending_sends;
+map<SubflowKey, uint64_t> subflow_messages;
+map<SubflowKey, PxnChunk> pxn_chunks;
+map<pair<int, int>, uint64_t> node_to_bytes_sent_map; // rank, direction (0=send)
+map<MsgEventKey, queue<MsgEvent>> sim_recv_waiting_hash;
+map<MsgEventKey, uint64_t> received_msg_standby_hash;
+
+constexpr uint16_t flow_pg = 3, flow_dport = 100;
+
+uint16_t reserve_flow_port(int src, int dst) {
+  const auto rdma = n.Get(src)->GetObject<RdmaDriver>()->m_rdma;
+  auto &next_port = portNumber[src][dst];
+  const uint16_t first_port = next_port;
+  do {
+    const uint16_t port = next_port++;
+    const SubflowKey key{port, src, dst};
+    if (!subflow_messages.count(key) && !pxn_chunks.count(key) &&
+        !rdma->GetQp(serverAddress[dst].Get(), port, flow_pg))
+      return port;
+  } while (next_port != first_port);
+  throw runtime_error("No free RDMA source port for " + to_string(src) + " -> " + to_string(dst));
+}
+
+void start_flow_qp(int src, int dst, uint16_t port, uint64_t size, int tag,
+                   bool global_metrics, int nic_hint = -1) {
+  const auto src_node = n.Get(src), dst_node = n.Get(dst);
+  const uint32_t window =
+      has_win ? (global_metrics ? maxBdp : pairBdp.at(src_node).at(dst_node)) : 0;
+  const uint64_t rtt = global_metrics ? maxRtt : pairRtt.at(src).at(dst);
+  RdmaClientHelper client(flow_pg, serverAddress[src], serverAddress[dst], port,
+                          flow_dport, size, window, rtt, nullptr, nullptr, tag, src, dst);
+  if (nic_hint != -1)
+    client.SetAttribute("NicHint", IntegerValue(nic_hint));
+  client.Install(src_node).Start(Time(0));
+}
+
+void start_pxn_leg(const shared_ptr<PxnMessage> &message, uint64_t size, bool first_leg) {
+  const int src = first_leg ? message->src : message->proxy;
+  const int dst = first_leg ? message->proxy : message->dst;
+  const uint16_t port = reserve_flow_port(src, dst);
+  pxn_chunks.emplace(SubflowKey{port, src, dst}, PxnChunk{message, first_leg});
+  start_flow_qp(src, dst, port, size, message->tag, false);
+}
+
+void start_pxn_chunk(shared_ptr<PxnMessage> message) {
+  message->launch_scheduled = false;
+  constexpr size_t max_active_chunks = 256;
+  if (message->active_chunks == max_active_chunks)
+    return;
+
+  const uint64_t size = std::min(pxn_chunk_bytes, message->unissued_bytes);
+  message->unissued_bytes -= size;
+  ++message->active_chunks;
+  start_pxn_leg(message, size, true);
+  if (message->unissued_bytes > 0) {
+    // Space leg-1 QPs by serialization time so packet round robin does not
+    // make all chunks finish together. The next QP can start during the ACK RTT.
+    const uint64_t bandwidth = pairBw.at(message->src).at(message->proxy);
+    const uint64_t serialization_ns =
+        (static_cast<unsigned __int128>(size) * 8000000000ULL + bandwidth - 1) / bandwidth;
+    message->launch_scheduled = true;
+    Simulator::Schedule(NanoSeconds(serialization_ns), start_pxn_chunk, message);
+  }
+}
+
+void send_flow(int src, int dst, uint64_t message_size,
+               void (*msg_handler)(void *), void *fun_arg, int tag) {
+  if (pxn_mode != PxnMode::Off) {
+    const int proxy = message_size > 0 ? pxn_proxy(src, dst) : -1;
+    if (proxy != -1) {
+      ++pxn_forwarded;
+      auto message = make_shared<PxnMessage>(
+          PxnMessage{src, proxy, dst, tag, {message_size, fun_arg, msg_handler}, message_size});
+      start_pxn_chunk(message);
+      return;
+    }
+    ++pxn_direct;
   }
 
-  // Verify that the (ns3 identified) sent message size matches what was
-  // expected by the system layer.
-  MsgEvent send_event = sim_send_waiting_hash[send_event_key];
-  if (send_event.remaining_msg_bytes != message_size) {
-    cerr << "The message size does not match what is expected. Something is "
-            "wrong."
-         << "tag, src_id, dst_id, expected msg_bytes, actual msg_bytes: " << tag
-         << " " << src_id << " " << dst_id << " "
-         << send_event.remaining_msg_bytes << " " << message_size << "\n";
-    exit(1);
+  if (message_size == 0) {
+    Simulator::ScheduleNow(msg_handler, fun_arg);
+    return;
   }
-  sim_send_waiting_hash.erase(send_event_key);
 
-  // Add to the number of total bytes sent.
-  if (node_to_bytes_sent_map.find(make_pair(src_id, 0)) == node_to_bytes_sent_map.end()) {
-    node_to_bytes_sent_map[make_pair(src_id, 0)] = message_size;
-  } else {
-    node_to_bytes_sent_map[make_pair(src_id, 0)] += message_size;
+  const auto src_node = n.Get(src);
+  const auto rdma = src_node->GetObject<RdmaDriver>()->m_rdma;
+  const auto route = rdma->m_rtTable.find(serverAddress[dst].Get());
+  if (route == rdma->m_rtTable.end() || route->second.empty()) {
+    throw runtime_error("No RDMA route for " + to_string(src) + " -> " + to_string(dst));
   }
-  send_event.callHandler();
+  const auto &interfaces = route->second;
+  // Keep every QP nonempty when the number of bytes is smaller than the cap.
+  size_t count = std::min<uint64_t>(message_size, interfaces.size());
+  if (max_subflows != 0)
+    count = std::min<size_t>(count, max_subflows);
+  const uint64_t message_id = next_message_id++;
+  pending_sends.emplace(message_id, PendingSend{{message_size, fun_arg, msg_handler}, count, tag});
+
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t size = message_size / count + (i < message_size % count);
+    const uint16_t port = reserve_flow_port(src, dst);
+    subflow_messages.emplace(SubflowKey{port, src, dst}, message_id);
+    start_flow_qp(src, dst, port, size, tag, global_t == 1,
+                  max_subflows != 1 ? interfaces[i] : -1);
+  }
+}
+
+void receive_flow(int src, int dst, uint64_t message_size,
+                  void (*msg_handler)(void *), void *fun_arg, int tag) {
+  const MsgEventKey key{tag, {src, dst}};
+  auto standby = received_msg_standby_hash.find(key);
+  if (standby != received_msg_standby_hash.end()) {
+    const uint64_t consumed = std::min(message_size, standby->second);
+    message_size -= consumed;
+    standby->second -= consumed;
+    if (standby->second == 0)
+      received_msg_standby_hash.erase(standby);
+  }
+  if (message_size == 0)
+    msg_handler(fun_arg);
+  else
+    sim_recv_waiting_hash[key].push({message_size, fun_arg, msg_handler});
+}
+
+// Subflow bytes satisfy posted receives for the same tag and endpoints in FIFO order.
+void notify_receiver_receive_data(int src, int dst, uint64_t message_size, int tag) {
+  node_to_bytes_sent_map[{dst, 1}] += message_size;
+  const MsgEventKey key{tag, {src, dst}};
+  uint64_t remaining_bytes = message_size;
+  while (remaining_bytes > 0) {
+    auto it = sim_recv_waiting_hash.find(key);
+    if (it == sim_recv_waiting_hash.end()) {
+      received_msg_standby_hash[key] += remaining_bytes;
+      break;
+    }
+    auto &waiting = it->second;
+    auto &event = waiting.front();
+    if (remaining_bytes < event.remaining_msg_bytes) {
+      event.remaining_msg_bytes -= remaining_bytes;
+      break;
+    }
+    remaining_bytes -= event.remaining_msg_bytes;
+    const MsgEvent completed_event = event;
+    waiting.pop();
+    if (waiting.empty())
+      sim_recv_waiting_hash.erase(it);
+    // A callback can post another receive for this key.
+    completed_event.callHandler();
+  }
 }
 
 void qp_finish_print_log(FILE *fout, Ptr<RdmaQueuePair> q) {
+  if (!fout)
+    return;
   uint32_t sid = ip_to_node_id(q->sip), did = ip_to_node_id(q->dip);
   uint64_t base_rtt = pairRtt[sid][did], b = pairBw[sid][did];
-  uint32_t total_bytes =
-      q->m_size +
-      ((q->m_size - 1) / packet_payload_size + 1) *
-          (CustomHeader::GetStaticWholeHeaderSize() -
-           IntHeader::GetStaticSize()); // translate to the minimum bytes
-                                        // required (with header but no INT)
-  uint64_t standalone_fct = base_rtt + total_bytes * 8000000000lu / b;
+  const uint64_t packets = q->m_size / packet_payload_size +
+                           (q->m_size % packet_payload_size != 0);
+  const auto total_bytes = static_cast<unsigned __int128>(q->m_size) +
+      static_cast<unsigned __int128>(packets) *
+      (CustomHeader::GetStaticWholeHeaderSize() - IntHeader::GetStaticSize());
+  const uint64_t standalone_fct = base_rtt + total_bytes * 8000000000ULL / b;
   // sip, dip, sport, dport, size (B), start_time, fct (ns), standalone_fct (ns)
-  fprintf(fout, "%08x %08x %u %u %lu %lu %lu %lu\n", q->sip.Get(), q->dip.Get(),
+  fprintf(fout, "%08x %08x %u %u %" PRIu64 " %" PRId64 " %" PRId64 " %" PRIu64 "\n",
+          q->sip.Get(), q->dip.Get(),
           q->sport, q->dport, q->m_size, q->startTime.GetTimeStep(),
           (Simulator::Now() - q->startTime).GetTimeStep(), standalone_fct);
   fflush(fout);
 }
 
-// qp_finish is triggered by NS3 to indicate that an RDMA queue pair has
-// finished. qp_finish is registered as the callback handlerto the RdmaClient
-// instance created at send_flow. This registration is done at
-// common.h::SetupNetwork().
+void finish_pxn_leg(const PxnChunk &chunk, uint64_t size) {
+  const auto &message = chunk.message;
+  if (chunk.first_leg) {
+    start_pxn_leg(message, size, false);
+  } else {
+    --message->active_chunks;
+    if (message->unissued_bytes > 0 && !message->launch_scheduled)
+      start_pxn_chunk(message);
+  }
+
+  // Count only the logical sender's bytes at its mode-specific completion point.
+  if (chunk.first_leg == (pxn_mode == PxnMode::Receiver)) {
+    message->send_event.remaining_msg_bytes -= size;
+    node_to_bytes_sent_map[{message->src, 0}] += size;
+    if (message->send_event.remaining_msg_bytes == 0)
+      message->send_event.callHandler();
+  }
+  if (!chunk.first_leg)
+    notify_receiver_receive_data(message->src, message->dst, size, message->tag);
+}
+
+// SetupNetwork registers qp_finish on each RDMA driver's QpComplete trace.
 void qp_finish(FILE *fout, Ptr<RdmaQueuePair> q) {
   uint32_t sid = ip_to_node_id(q->sip), did = ip_to_node_id(q->dip);
   qp_finish_print_log(fout, q);
@@ -265,19 +358,36 @@ void qp_finish(FILE *fout, Ptr<RdmaQueuePair> q) {
   Ptr<RdmaDriver> rdma = dstNode->GetObject<RdmaDriver>();
   rdma->m_rdma->DeleteRxQp(q->sip.Get(), q->m_pg, q->sport);
 
-  // Identify the tag of this message.
-  if (sender_src_port_map.find(make_pair(q->sport, make_pair(sid, did))) ==
-      sender_src_port_map.end()) {
-    cout << "could not find the tag, there must be something wrong" << endl;
-    exit(-1);
+  const SubflowKey key{q->sport, sid, did};
+  auto pxn = pxn_chunks.find(key);
+  if (pxn != pxn_chunks.end()) {
+    const PxnChunk chunk = std::move(pxn->second);
+    pxn_chunks.erase(pxn);
+    finish_pxn_leg(chunk, q->m_size);
+    return;
   }
-  int tag = sender_src_port_map[make_pair(q->sport, make_pair(sid, did))];
-  sender_src_port_map.erase(make_pair(q->sport, make_pair(sid, did)));
 
-  // Let sender knows that the flow has finished.
-  notify_sender_sending_finished(sid, did, q->m_size, tag, q->sport);
+  auto subflow = subflow_messages.find(key);
+  if (subflow == subflow_messages.end())
+    throw runtime_error("Missing RDMA message for completed subflow " +
+                        to_string(sid) + " -> " + to_string(did) +
+                        ", source port " + to_string(q->sport));
+  const uint64_t message_id = subflow->second;
+  subflow_messages.erase(subflow);
+  auto &send = pending_sends.at(message_id);
+  const int tag = send.tag;
+  if (q->m_size > send.event.remaining_msg_bytes)
+    throw runtime_error("RDMA subflow bytes exceed message size");
+  send.event.remaining_msg_bytes -= q->m_size;
+  node_to_bytes_sent_map[{sid, 0}] += q->m_size;
+  if (--send.remaining_subflows == 0) {
+    if (send.event.remaining_msg_bytes != 0)
+      throw runtime_error("RDMA subflow bytes do not sum to message size");
+    const MsgEvent event = send.event;
+    pending_sends.erase(message_id);
+    event.callHandler();
+  }
 
-  // Let receiver knows that it has received packets.
   notify_receiver_receive_data(sid, did, q->m_size, tag);
 }
 
@@ -291,6 +401,8 @@ int setup_ns3_simulation(string network_configuration) {
     return -1;
   }
 
-  return 0;
+  if (pxn_mode != PxnMode::Off)
+    setup_pxn_hosts();
 
+  return 0;
 }
