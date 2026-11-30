@@ -592,6 +592,7 @@ int main(int argc, char* argv[]) {
         }
     }
     monitor.Finish();
+    fault_injector.Shutdown();
     if (pxn_mode != PxnMode::Off) {
         cout << "PXN " << (pxn_mode == PxnMode::Sender ? "sender" : "receiver")
              << " pxn_forwarded=" << pxn_forwarded

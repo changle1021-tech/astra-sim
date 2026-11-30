@@ -183,9 +183,24 @@ uint16_t reserve_flow_port(int src, int dst) {
 void start_flow_qp(int src, int dst, uint16_t port, uint64_t size, int tag,
                    bool global_metrics, int nic_hint = -1) {
   const auto src_node = n.Get(src), dst_node = n.Get(dst);
-  const uint32_t window =
-      has_win ? (global_metrics ? maxBdp : pairBdp.at(src_node).at(dst_node)) : 0;
-  const uint64_t rtt = global_metrics ? maxRtt : pairRtt.at(src).at(dst);
+  uint32_t window = 0;
+  if (has_win) {
+    if (global_metrics) {
+      window = maxBdp;
+    } else {
+      auto it_s = pairBdp.find(src_node);
+      if (it_s != pairBdp.end() && it_s->second.count(dst_node))
+        window = it_s->second.at(dst_node);
+      else
+        window = maxBdp;
+    }
+  }
+  uint64_t rtt = maxRtt;
+  if (!global_metrics) {
+    auto it_r = pairRtt.find(src);
+    if (it_r != pairRtt.end() && it_r->second.count(dst))
+      rtt = it_r->second.at(dst);
+  }
   RdmaClientHelper client(flow_pg, serverAddress[src], serverAddress[dst], port,
                           flow_dport, size, window, rtt, nullptr, nullptr, tag, src, dst);
   if (nic_hint != -1)
@@ -244,14 +259,18 @@ void send_flow(int src, int dst, uint64_t message_size,
   const auto src_node = n.Get(src);
   const auto rdma = src_node->GetObject<RdmaDriver>()->m_rdma;
   const auto route = rdma->m_rtTable.find(serverAddress[dst].Get());
-  if (route == rdma->m_rtTable.end() || route->second.empty()) {
+  const bool has_route = (route != rdma->m_rtTable.end() && !route->second.empty());
+  if (!has_route && !fault_injector.HasEvents() && ib_timeout == 0) {
     throw runtime_error("No RDMA route for " + to_string(src) + " -> " + to_string(dst));
   }
-  const auto &interfaces = route->second;
-  // Keep every QP nonempty when the number of bytes is smaller than the cap.
-  size_t count = std::min<uint64_t>(message_size, interfaces.size());
-  if (max_subflows != 0)
-    count = std::min<size_t>(count, max_subflows);
+  size_t count = 1;
+  if (has_route) {
+    const auto &interfaces = route->second;
+    // Keep every QP nonempty when the number of bytes is smaller than the cap.
+    count = std::min<uint64_t>(message_size, interfaces.size());
+    if (max_subflows != 0)
+      count = std::min<size_t>(count, max_subflows);
+  }
   const uint64_t message_id = next_message_id++;
   pending_sends.emplace(message_id, PendingSend{{message_size, fun_arg, msg_handler}, count, tag});
 
@@ -260,7 +279,7 @@ void send_flow(int src, int dst, uint64_t message_size,
     const uint16_t port = reserve_flow_port(src, dst);
     subflow_messages.emplace(SubflowKey{port, src, dst}, message_id);
     start_flow_qp(src, dst, port, size, tag, global_t == 1,
-                  max_subflows != 1 ? interfaces[i] : -1);
+                  (has_route && max_subflows != 1) ? route->second[i] : -1);
   }
 }
 
