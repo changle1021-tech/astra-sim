@@ -114,12 +114,15 @@ class LLMConverter:
         num_npus: int,
         npu_offset: int = 0,
         local_offloading: bool = False,
+        custom_coll_resolver=None,
     ):
         self.input_filename = input_filename
         self.output_filename = output_filename
         self.num_npus = num_npus
         self.npu_offset = npu_offset
         self.local_offloading = local_offloading
+        self.custom_coll_resolver = custom_coll_resolver
+        self._current_npu_id = npu_offset
         self.next_node_id = 0
 
         # For send & recv nodes
@@ -253,6 +256,10 @@ class LLMConverter:
         if involved_dim is not None:
             node.attr.append(ChakraAttr(name="involved_dim",
                                         bool_list=BoolList(values=involved_dim)))
+        if self.custom_coll_resolver is not None:
+            prefix = self.custom_coll_resolver(comm_type, comm_size, involved_dim, self._current_npu_id)
+            if prefix is not None:
+                node.attr.append(ChakraAttr(name="custom_impl", string_val=prefix))
         return node
 
     def get_comm_node(self, is_send: bool, layer_name: str, comm_type: str, comm_size: int,
@@ -452,6 +459,7 @@ class LLMConverter:
                 # rebind layer_end if it ever overruns.
                 layer_start, layer_end = stage_edges[npu_group]
                 npu_id = npu_group * npus_per_group + npu_offset + self.npu_offset
+                self._current_npu_id = npu_id
                 output_filename = "%s.%d.et" % (self.output_filename, npu_id)
                 first_comp_node = True
                 with open(output_filename, "wb") as g:
@@ -792,6 +800,7 @@ class LLMConverter:
                 # rebind layer_end if it ever overruns.
                 layer_start, layer_end = stage_edges[npu_group]
                 npu_id = npu_group * npus_per_group + npu_offset + self.npu_offset
+                self._current_npu_id = npu_id
                 output_filename1 = "%s.%d.et" % (self.output_filename, npu_id)
                 output_filename2 = "%s.%d.et" % (self.output_filename, npu_id + self.num_npus) # sender for prefill-decode
                 first_comp_node = True
