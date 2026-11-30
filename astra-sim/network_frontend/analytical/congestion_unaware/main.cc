@@ -399,6 +399,8 @@ int main(int argc, char* argv[]) {
         clear_suppression();
       }
 
+      while (!exit) {
+      const long long gen_before = state_gen;
       for (std::size_t idx = 0; idx < end_npu_ids.size(); ++idx) {
         int npu_id = end_npu_ids[idx];
         const auto target_iteration = systems[npu_id]->workload->iteration;
@@ -562,6 +564,10 @@ int main(int argc, char* argv[]) {
                 ->add_workload(new_filename, managed_systems[idx]);
           }
         }
+      }
+      if (state_gen == gen_before) {
+        break;
+      }
       }
 
       if (asked_any) {

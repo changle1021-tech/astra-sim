@@ -562,19 +562,28 @@ int main(int argc, char* argv[]) {
         ns3::Simulator::RunOneEvent();
         monitor.Sample();
         bool asked = false;
-        for (std::size_t i = 0; i < ends.size(); ++i) {
-            const int rank = ends[i];
-            const auto* workload = systems[rank]->workload;
-            if (!workload->is_sleep && workload->is_finished &&
-                completed_iteration(completion_groups[i], workload->iteration)) {
-                asked = ask(rank, {}) || asked;
+        // Drain all state-changing polls (e.g. DP barrier joins/round closures
+        // returning "pass -1" or dispatching workloads) at the current timestamp
+        // before falling back to the 1 ms idle-queue advance.
+        while (!exit) {
+            const long long gen_before = state_gen;
+            bool pass_asked = false;
+            for (std::size_t i = 0; i < ends.size(); ++i) {
+                const int rank = ends[i];
+                const auto* workload = systems[rank]->workload;
+                if (!workload->is_sleep && workload->is_finished &&
+                    completed_iteration(completion_groups[i], workload->iteration)) {
+                    pass_asked = ask(rank, {}) || pass_asked;
+                }
+                if (exit) break;
             }
             if (exit) break;
-        }
-        if (exit) break;
-        for (std::size_t i = 0; i < starts.size(); ++i) {
-            asked = ask(starts[i], managed_systems[i]) || asked;
-            if (exit) break;
+            for (std::size_t i = 0; i < starts.size(); ++i) {
+                pass_asked = ask(starts[i], managed_systems[i]) || pass_asked;
+                if (exit) break;
+            }
+            asked = asked || pass_asked;
+            if (state_gen == gen_before) break;
         }
         if (asked) unasked_rounds = 0;
         else if (++unasked_rounds >= kSuppressionBackstop) {
