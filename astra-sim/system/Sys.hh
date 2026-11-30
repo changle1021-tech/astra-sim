@@ -145,6 +145,13 @@ class Sys : public Callable {
         ComType collective_type,
         int explicit_priority,
         CommunicatorGroup* communicator_group);
+    DataSet* generate_custom_collective(
+        const std::string& et_prefix,
+        uint64_t size,
+        std::vector<bool> dimensions_involved,
+        ComType collective_type,
+        CommunicatorGroup* communicator_group,
+        int explicit_priority);
     CollectivePhase generate_collective_phase(ComType collective_type,
                                               BasicLogicalTopology* topology,
                                               uint64_t data_size,

@@ -47,7 +47,12 @@ class HardwareResourceChakra {
  */
 class ChakraImpl : public Algorithm {
   public:
-    ChakraImpl(std::string et_filename, int id);
+    ChakraImpl(std::string et_filename,
+               int id,
+               int tag_offset = 0,
+               ComType com_type = ComType::All_Reduce,
+               uint64_t size = 0);
+    ~ChakraImpl() override;
 
     // Runs the collective algorithm. This function is only called once to start
     // the algorithm.
@@ -66,6 +71,8 @@ class ChakraImpl : public Algorithm {
 
     // Rank Id
     int id;
+    // Per-collective tag offset to isolate consecutive custom collectives.
+    int tag_offset;
     // ET Feeder for the Chakra ET for this specific rank.
     Chakra::ETFeeder* et_feeder;
     // Tracks availability of hardware resources (e.g. prevent two send ET nodes

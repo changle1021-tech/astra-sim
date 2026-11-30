@@ -304,7 +304,30 @@ void Workload::issue_comm(shared_ptr<Chakra::ETFeederNode> node) {
 
     if (!node->is_cpu_op() &&
         (node->type() == ChakraNodeType::COMM_COLL_NODE)) {
-        if (node->comm_type() == ChakraCollectiveCommType::ALL_REDUCE) {
+        if (node->has_other_attr("custom_impl")) {
+            ComType com_type = ComType::All_Reduce;
+            if (node->comm_type() == ChakraCollectiveCommType::ALL_REDUCE) {
+                com_type = ComType::All_Reduce;
+            } else if (node->comm_type() == ChakraCollectiveCommType::ALL_TO_ALL) {
+                com_type = ComType::All_to_All;
+            } else if (node->comm_type() == ChakraCollectiveCommType::ALL_GATHER) {
+                com_type = ComType::All_Gather;
+            } else if (node->comm_type() == ChakraCollectiveCommType::REDUCE_SCATTER) {
+                com_type = ComType::Reduce_Scatter;
+            } else {
+                LoggerFactory::get_logger("workload")
+                    ->critical("Unsupported collective type for custom_impl");
+                exit(EXIT_FAILURE);
+            }
+            const std::string& et_prefix =
+                node->get_other_attr("custom_impl").string_val();
+            DataSet* fp = sys->generate_custom_collective(
+                et_prefix, node->comm_size(), involved_dim, com_type,
+                comm_group, node->comm_priority());
+            collective_comm_node_id_map[fp->my_id] = node->id();
+            collective_comm_wrapper_map[fp->my_id] = fp;
+            fp->set_notifier(this, EventType::CollectiveCommunicationFinished);
+        } else if (node->comm_type() == ChakraCollectiveCommType::ALL_REDUCE) {
             DataSet* fp =
                 sys->generate_all_reduce(node->comm_size(), involved_dim,
                                          comm_group, node->comm_priority());

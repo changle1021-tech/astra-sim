@@ -17,16 +17,28 @@ using namespace Chakra;
 
 typedef ChakraProtoMsg::NodeType ChakraNodeType;
 
-ChakraImpl::ChakraImpl(std::string et_filename, int id) : Algorithm() {
+ChakraImpl::ChakraImpl(std::string et_filename,
+                       int id,
+                       int tag_offset,
+                       ComType com_type,
+                       uint64_t size)
+    : Algorithm(), id(id), tag_offset(tag_offset), hw_resource(nullptr) {
+    this->comType = com_type;
+    this->data_size = size;
+    this->final_data_size = size;
     this->et_feeder = new Chakra::ETFeeder(et_filename);
-    this->id = id;
+}
+
+ChakraImpl::~ChakraImpl() {
+    delete et_feeder;
+    et_feeder = nullptr;
 }
 
 void ChakraImpl::issue(shared_ptr<Chakra::ETFeederNode> node) {
     ChakraNodeType type = node->type();
     if (type == ChakraNodeType::COMM_SEND_NODE) {
         sim_request snd_req;
-        snd_req.srcRank = node->comm_src();
+        snd_req.srcRank = stream->owner->id;
         snd_req.dstRank = node->comm_dst();
         snd_req.reqType = UINT8;
         SendPacketEventHandlerData* sehd = new SendPacketEventHandlerData;
@@ -39,9 +51,9 @@ void ChakraImpl::issue(shared_ptr<Chakra::ETFeederNode> node) {
             // Note that we're using the comm size as hardcoded in the Impl
             // Chakra et, ed through the comm. api, and ignore the comm.size fed
             // in the workload chakra et. TODO: fix.
-            node->comm_size(), UINT8, node->comm_dst(), node->comm_tag(),
-            &snd_req, Sys::FrontEndSendRecvType::NATIVE, &Sys::handleEvent,
-            sehd);
+            node->comm_size(), UINT8, node->comm_dst(),
+            tag_offset + static_cast<int>(node->comm_tag()), &snd_req,
+            Sys::FrontEndSendRecvType::NATIVE, &Sys::handleEvent, sehd);
     } else if (type == ChakraNodeType::COMM_RECV_NODE) {
         sim_request rcv_req;
         RecvPacketEventHandlerData* rcehd = new RecvPacketEventHandlerData;
@@ -51,8 +63,8 @@ void ChakraImpl::issue(shared_ptr<Chakra::ETFeederNode> node) {
         rcehd->event = EventType::PacketReceived;
         stream->owner->front_end_sim_recv(
             0, Sys::dummy_data, node->comm_size(), UINT8, node->comm_src(),
-            node->comm_tag(), &rcv_req, Sys::FrontEndSendRecvType::NATIVE,
-            &Sys::handleEvent, rcehd);
+            tag_offset + static_cast<int>(node->comm_tag()), &rcv_req,
+            Sys::FrontEndSendRecvType::NATIVE, &Sys::handleEvent, rcehd);
     } else if (type == ChakraNodeType::COMP_NODE) {
         // This Compute corresponds to a reduce operation. The computation time
         // here is assumed to be trivial.
@@ -87,11 +99,10 @@ void ChakraImpl::call(EventType event, CallData* data) {
     }
 
     WorkloadLayerHandlerData* wlhd = (WorkloadLayerHandlerData*)data;
-    shared_ptr<Chakra::ETFeederNode> node =
-        et_feeder->lookupNode(wlhd->node_id);
     et_feeder->freeChildrenNodes(wlhd->node_id);
     issue_dep_free_nodes();
     et_feeder->removeNode(wlhd->node_id);
+    issue_dep_free_nodes();
     delete wlhd;
 
     if (!et_feeder->hasNodesToIssue()) {

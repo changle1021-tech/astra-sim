@@ -797,6 +797,44 @@ DataSet* Sys::generate_reduce_scatter(uint64_t size,
     }
 }
 
+DataSet* Sys::generate_custom_collective(
+    const string& et_prefix,
+    uint64_t size,
+    vector<bool> dimensions_involved,
+    ComType collective_type,
+    CommunicatorGroup* communicator_group,
+    int explicit_priority) {
+    DataSet* dataset = new DataSet(1);
+    int pri = get_priority(explicit_priority);
+    LogicalTopology* topology = get_logical_topology(collective_type);
+    int stream_id = num_streams++;
+    if (communicator_group != nullptr) {
+        stream_id = communicator_group->num_streams++;
+    } else {
+        stream_id = collective_tags.next(
+            dimensions_involved, topology->get_num_of_dimensions());
+    }
+    // Keep custom SEND/RECV tags strictly inside the NATIVE range [0, 500M)
+    // while giving every collective 500,000 distinct flow tags across 1,000
+    // consecutive collectives before wrapping.
+    const int tag_offset = (stream_id % 1000) * 500000;
+    const string filename = et_prefix + "." + to_string(id) + ".et";
+    pair<int, RingTopology::Direction> queue =
+        vLevels->get_next_queue_at_level_first(0);
+    CollectivePhase phase(
+        this, queue.first,
+        new ChakraImpl(filename, id, tag_offset, collective_type, size));
+    list<CollectivePhase> vect;
+    vect.push_back(phase);
+    StreamBaseline* newStream =
+        new StreamBaseline(this, dataset, stream_id, vect, pri);
+    newStream->logical_collective = collective_type;
+    newStream->current_queue_id = -1;
+    insert_into_ready_list(newStream);
+    dataset->total_streams = 1;
+    return dataset;
+}
+
 DataSet* Sys::generate_collective(
     uint64_t size,
     LogicalTopology* topology,
