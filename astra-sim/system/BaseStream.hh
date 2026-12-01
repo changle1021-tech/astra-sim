@@ -58,6 +58,17 @@ class BaseStream : public Callable, public StreamStat {
     int test;
     int test2;
     uint64_t phase_latencies[10];
+    int chunk_idx = 0;
+    int trace_last_phase_key = -1;
+    int trace_step_counter = 0;
+
+    int next_trace_step(int phase_key) {
+        if (phase_key != trace_last_phase_key) {
+            trace_last_phase_key = phase_key;
+            trace_step_counter = 0;
+        }
+        return trace_step_counter++;
+    }
 };
 
 }  // namespace AstraSim

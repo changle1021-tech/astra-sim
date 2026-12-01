@@ -43,6 +43,12 @@ struct sim_request {
     uint32_t vnet;
     uint32_t layerNum;
     ComType logical_collective = ComType::None;
+    int trace_dataset_id = -1;
+    int trace_chunk_idx = 0;
+    int trace_phase_idx = 0;
+    ComType trace_phase_op = ComType::None;
+    int trace_step_idx = 0;
+    int trace_nccl_fid = -1;
 };
 
 class MetaData {

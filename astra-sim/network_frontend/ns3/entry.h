@@ -1,6 +1,7 @@
 #undef PGO_TRAINING
 #define PATH_TO_PGO_CONFIG "path_to_pgo_config"
 
+#include "astra-sim/common/CommTrace.hh"
 #include "common.h"
 #include "ns3/applications-module.h"
 #include "ns3/core-module.h"
@@ -14,9 +15,6 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
-#include <ns3/integer.h>
-#include <ns3/rdma-client-helper.h>
-#include <ns3/rdma-client.h>
 #include <ns3/rdma-driver.h>
 #include <ns3/rdma.h>
 #include <ns3/sim-setting.h>
@@ -46,10 +44,38 @@ struct MsgEvent {
   void callHandler() const { msg_handler(fun_arg); }
 };
 
+struct MsgTraceInfo {
+  int rank = -1;
+  int dataset_id = -1;
+  int stream_id = -1;
+  int chunk_idx = 0;
+  int phase_idx = 0;
+  AstraSim::ComType phase_op = AstraSim::ComType::None;
+  int step_idx = 0;
+  int nccl_fid = -1;
+  int src = -1;
+  int dst = -1;
+  int pxn_proxy = -1;
+  uint64_t size_bytes = 0;
+  uint64_t start_ns = 0;
+  uint32_t total_subflows = 0;
+  uint64_t min_fct_ns = UINT64_MAX;
+  uint64_t max_fct_ns = 0;
+  map<string, uint32_t> path_counts;
+};
+
+struct SubflowTraceInfo {
+  uint64_t msg_id = 0;
+  int leg = 0;
+  int nic_hint = -1;
+  string path_start;
+};
+
 struct PendingSend {
   MsgEvent event;
   size_t remaining_subflows;
   int tag;
+  MsgTraceInfo trace;
 };
 
 using MsgEventKey = pair<int, pair<int, int>>; // tag, (src, dst)
@@ -147,6 +173,8 @@ struct PxnMessage {
   uint64_t unissued_bytes;
   size_t active_chunks = 0;
   bool launch_scheduled = false;
+  uint64_t trace_msg_id = 0;
+  MsgTraceInfo trace;
 };
 
 struct PxnChunk {
@@ -156,15 +184,142 @@ struct PxnChunk {
 };
 
 uint32_t max_subflows = 1;
+uint64_t min_subflow_bytes = 8192;
+bool min_subflow_bytes_explicit = false;
 uint64_t next_message_id = 0;
+uint64_t next_trace_msg_id = 1;
 map<uint64_t, PendingSend> pending_sends;
 map<SubflowKey, uint64_t> subflow_messages;
+map<SubflowKey, SubflowTraceInfo> subflow_traces;
 map<SubflowKey, PxnChunk> pxn_chunks;
 map<pair<int, int>, uint64_t> node_to_bytes_sent_map; // rank, direction (0=send)
 map<MsgEventKey, queue<MsgEvent>> sim_recv_waiting_hash;
 map<MsgEventKey, uint64_t> received_msg_standby_hash;
 
 constexpr uint16_t flow_pg = 3, flow_dport = 100;
+
+inline Ptr<Node> get_peer_node(Ptr<NetDevice> dev) {
+  if (!dev) return nullptr;
+  Ptr<Channel> ch = dev->GetChannel();
+  if (!ch) return nullptr;
+  for (std::size_t k = 0; k < ch->GetNDevices(); ++k) {
+    Ptr<NetDevice> other = ch->GetDevice(k);
+    if (other != dev) return other->GetNode();
+  }
+  return nullptr;
+}
+
+string probe_qp_path(int src, int dst, uint16_t sport, uint16_t dport, int nic_hint) {
+  if (src == dst) return to_string(src);
+  if (src < 0 || dst < 0 || static_cast<uint32_t>(src) >= n.GetN() ||
+      static_cast<uint32_t>(dst) >= n.GetN()) {
+    return to_string(src) + ">INVALID";
+  }
+  Ptr<Node> src_node = n.Get(src);
+  Ptr<RdmaDriver> drv = src_node->GetObject<RdmaDriver>();
+  if (!drv || !drv->m_rdma) return to_string(src) + ">UNREACHABLE";
+  Ptr<RdmaHw> rdma = drv->m_rdma;
+  const uint32_t sip = serverAddress[src].Get();
+  const uint32_t dip = serverAddress[dst].Get();
+  auto rt = rdma->m_rtTable.find(dip);
+  if (rt == rdma->m_rtTable.end() || rt->second.empty()) {
+    return to_string(src) + ">UNREACHABLE";
+  }
+  const auto &nics = rt->second;
+  int nic_idx = -1;
+  if (nic_hint >= 0 && std::find(nics.begin(), nics.end(), nic_hint) != nics.end()) {
+    nic_idx = nic_hint;
+  } else {
+    union {
+      struct {
+        uint32_t sip, dip;
+        uint16_t sport, dport;
+      };
+      char c[12];
+    } buf;
+    buf.sip = sip;
+    buf.dip = dip;
+    buf.sport = sport;
+    buf.dport = dport;
+    nic_idx = nics[Hash32(buf.c, 12) % nics.size()];
+  }
+  if (nic_idx < 0 || static_cast<size_t>(nic_idx) >= rdma->m_nic.size() || !rdma->m_nic[nic_idx].dev) {
+    return to_string(src) + ">UNREACHABLE";
+  }
+  string path = to_string(src);
+  Ptr<Node> curr = get_peer_node(rdma->m_nic[nic_idx].dev);
+  if (!curr) return path + ">UNREACHABLE";
+  vector<uint32_t> visited;
+  visited.push_back(static_cast<uint32_t>(src));
+  for (int hop = 0; hop < 16 && curr; ++hop) {
+    const uint32_t cid = curr->GetId();
+    path.push_back('>');
+    path += to_string(cid);
+    if (cid == static_cast<uint32_t>(dst)) {
+      return path;
+    }
+    if (std::find(visited.begin(), visited.end(), cid) != visited.end()) {
+      return path + ">LOOP";
+    }
+    visited.push_back(cid);
+    if (curr->GetNodeType() != 1) {
+      return path + ">UNREACHABLE";
+    }
+    Ptr<SwitchNode> sw = DynamicCast<SwitchNode>(curr);
+    if (!sw) return path + ">UNREACHABLE";
+    int out_dev = sw->PeekOutDev(sip, dip, sport, dport);
+    if (out_dev < 0 || static_cast<uint32_t>(out_dev) >= curr->GetNDevices()) {
+      return path + ">UNREACHABLE";
+    }
+    curr = get_peer_node(curr->GetDevice(static_cast<uint32_t>(out_dev)));
+  }
+  return path + ">TRUNCATED";
+}
+
+string format_path_summary(const map<string, uint32_t> &path_counts) {
+  string out;
+  bool first = true;
+  for (const auto &kv : path_counts) {
+    if (!first) out.push_back(';');
+    first = false;
+    out += kv.first;
+    out.push_back('*');
+    out += to_string(kv.second);
+  }
+  return out;
+}
+
+uint64_t compute_standalone_fct(Ptr<RdmaQueuePair> q) {
+  uint32_t sid = ip_to_node_id(q->sip), did = ip_to_node_id(q->dip);
+  uint64_t base_rtt = pairRtt[sid][did], b = pairBw[sid][did];
+  const uint64_t packets = q->m_size / packet_payload_size +
+                           (q->m_size % packet_payload_size != 0);
+  const auto total_bytes = static_cast<unsigned __int128>(q->m_size) +
+      static_cast<unsigned __int128>(packets) *
+      (CustomHeader::GetStaticWholeHeaderSize() - IntHeader::GetStaticSize());
+  return b > 0 ? (base_rtt + total_bytes * 8000000000ULL / b) : base_rtt;
+}
+
+MsgTraceInfo make_msg_trace(int src, int dst, int proxy, uint64_t size, int tag,
+                            const AstraSim::sim_request *request) {
+  MsgTraceInfo info;
+  info.rank = src;
+  info.stream_id = tag;
+  info.src = src;
+  info.dst = dst;
+  info.pxn_proxy = proxy;
+  info.size_bytes = size;
+  info.start_ns = static_cast<uint64_t>(Simulator::Now().GetNanoSeconds());
+  if (request != nullptr) {
+    info.dataset_id = request->trace_dataset_id;
+    info.chunk_idx = request->trace_chunk_idx;
+    info.phase_idx = request->trace_phase_idx;
+    info.phase_op = request->trace_phase_op;
+    info.step_idx = request->trace_step_idx;
+    info.nccl_fid = request->trace_nccl_fid;
+  }
+  return info;
+}
 
 uint16_t reserve_flow_port(int src, int dst) {
   const auto rdma = n.Get(src)->GetObject<RdmaDriver>()->m_rdma;
@@ -201,18 +356,33 @@ void start_flow_qp(int src, int dst, uint16_t port, uint64_t size, int tag,
     if (it_r != pairRtt.end() && it_r->second.count(dst))
       rtt = it_r->second.at(dst);
   }
-  RdmaClientHelper client(flow_pg, serverAddress[src], serverAddress[dst], port,
-                          flow_dport, size, window, rtt, nullptr, nullptr, tag, src, dst);
-  if (nic_hint != -1)
-    client.SetAttribute("NicHint", IntegerValue(nic_hint));
-  client.Install(src_node).Start(Time(0));
+  const auto sip = serverAddress[src], dip = serverAddress[dst];
+  // Preserve the former Application's Initialize -> Start event ordering and
+  // node context without keeping one Application alive per completed subflow.
+  Simulator::ScheduleWithContext(src_node->GetId(), Time(0), [=] {
+    Simulator::Schedule(Time(0), [=] {
+      const auto rdma = src_node->GetObject<RdmaDriver>()->m_rdma;
+      const Callback<void> noop([] {});
+      rdma->AddQueuePair(src, dst, tag, size, flow_pg, sip, dip, port,
+                         flow_dport, window, rtt, noop, noop, nic_hint);
+    });
+  });
 }
 
 void start_pxn_leg(const shared_ptr<PxnMessage> &message, uint64_t size, bool first_leg) {
   const int src = first_leg ? message->src : message->proxy;
   const int dst = first_leg ? message->proxy : message->dst;
   const uint16_t port = reserve_flow_port(src, dst);
-  pxn_chunks.emplace(SubflowKey{port, src, dst}, PxnChunk{message, first_leg});
+  const SubflowKey key{port, src, dst};
+  pxn_chunks.emplace(key, PxnChunk{message, first_leg});
+  if (AstraSim::CommTrace::instance().enabled()) {
+    SubflowTraceInfo st;
+    st.msg_id = message->trace_msg_id;
+    st.leg = first_leg ? 1 : 2;
+    st.nic_hint = -1;
+    st.path_start = probe_qp_path(src, dst, port, flow_dport, -1);
+    subflow_traces[key] = std::move(st);
+  }
   start_flow_qp(src, dst, port, size, message->tag, false);
 }
 
@@ -238,13 +408,23 @@ void start_pxn_chunk(shared_ptr<PxnMessage> message) {
 }
 
 void send_flow(int src, int dst, uint64_t message_size,
-               void (*msg_handler)(void *), void *fun_arg, int tag) {
+               void (*msg_handler)(void *), void *fun_arg, int tag,
+               const AstraSim::sim_request *request = nullptr) {
   if (pxn_mode != PxnMode::Off) {
     const int proxy = message_size > 0 ? pxn_proxy(src, dst) : -1;
     if (proxy != -1) {
       ++pxn_forwarded;
-      auto message = make_shared<PxnMessage>(
-          PxnMessage{src, proxy, dst, tag, {message_size, fun_arg, msg_handler}, message_size});
+      auto message = make_shared<PxnMessage>();
+      message->src = src;
+      message->proxy = proxy;
+      message->dst = dst;
+      message->tag = tag;
+      message->send_event = {message_size, fun_arg, msg_handler};
+      message->unissued_bytes = message_size;
+      if (AstraSim::CommTrace::instance().enabled()) {
+        message->trace_msg_id = next_trace_msg_id++;
+        message->trace = make_msg_trace(src, dst, proxy, message_size, tag, request);
+      }
       start_pxn_chunk(message);
       return;
     }
@@ -266,20 +446,56 @@ void send_flow(int src, int dst, uint64_t message_size,
   size_t count = 1;
   if (has_route) {
     const auto &interfaces = route->second;
-    // Keep every QP nonempty when the number of bytes is smaller than the cap.
-    count = std::min<uint64_t>(message_size, interfaces.size());
+    const uint64_t pkt = packet_payload_size > 0 ? static_cast<uint64_t>(packet_payload_size) : 1ULL;
+    const uint64_t effective_min = min_subflow_bytes_explicit
+        ? min_subflow_bytes
+        : std::max<uint64_t>(min_subflow_bytes, pkt);
+    // Split across interfaces only when each subflow carries at least effective_min bytes.
+    const uint64_t by_size = std::max<uint64_t>(1, message_size / effective_min);
+    count = std::min<uint64_t>(interfaces.size(), by_size);
     if (max_subflows != 0)
       count = std::min<size_t>(count, max_subflows);
   }
   const uint64_t message_id = next_message_id++;
-  pending_sends.emplace(message_id, PendingSend{{message_size, fun_arg, msg_handler}, count, tag});
+  PendingSend ps{{message_size, fun_arg, msg_handler}, count, tag, {}};
+  uint64_t trace_mid = 0;
+  if (AstraSim::CommTrace::instance().enabled()) {
+    trace_mid = next_trace_msg_id++;
+    ps.trace = make_msg_trace(src, dst, -1, message_size, tag, request);
+    ps.trace.total_subflows = static_cast<uint32_t>(count);
+  }
+  pending_sends.emplace(message_id, std::move(ps));
+
+  const uint64_t pkt = packet_payload_size > 0 ? static_cast<uint64_t>(packet_payload_size) : 0ULL;
+  const bool packet_aligned = (count > 1 && pkt > 0 && message_size >= count * pkt);
+  const uint64_t full_pkts = packet_aligned ? (message_size / pkt) : 0ULL;
+  const uint64_t tail_rem = packet_aligned ? (message_size % pkt) : 0ULL;
+  const uint64_t base_pkts = packet_aligned ? (full_pkts / count) : 0ULL;
+  const uint64_t extra_pkts = packet_aligned ? (full_pkts % count) : 0ULL;
 
   for (size_t i = 0; i < count; ++i) {
-    const uint64_t size = message_size / count + (i < message_size % count);
+    uint64_t size;
+    if (count == 1) {
+      size = message_size;
+    } else if (packet_aligned) {
+      size = (base_pkts + (i < extra_pkts ? 1ULL : 0ULL)) * pkt +
+             (i + 1 == count ? tail_rem : 0ULL);
+    } else {
+      size = message_size / count + (i < message_size % count);
+    }
     const uint16_t port = reserve_flow_port(src, dst);
-    subflow_messages.emplace(SubflowKey{port, src, dst}, message_id);
-    start_flow_qp(src, dst, port, size, tag, global_t == 1,
-                  (has_route && max_subflows != 1) ? route->second[i] : -1);
+    const int nic_hint = (has_route && count > 1) ? route->second[i] : -1;
+    const SubflowKey key{port, src, dst};
+    subflow_messages.emplace(key, message_id);
+    if (AstraSim::CommTrace::instance().enabled()) {
+      SubflowTraceInfo st;
+      st.msg_id = trace_mid;
+      st.leg = 0;
+      st.nic_hint = nic_hint;
+      st.path_start = probe_qp_path(src, dst, port, flow_dport, nic_hint);
+      subflow_traces[key] = std::move(st);
+    }
+    start_flow_qp(src, dst, port, size, tag, global_t == 1, nic_hint);
   }
 }
 
@@ -354,6 +570,18 @@ void finish_pxn_leg(const PxnChunk &chunk, uint64_t size) {
     --message->active_chunks;
     if (message->unissued_bytes > 0 && !message->launch_scheduled)
       start_pxn_chunk(message);
+    if (AstraSim::CommTrace::instance().enabled() &&
+        message->unissued_bytes == 0 && message->active_chunks == 0) {
+      const auto &tr = message->trace;
+      const uint64_t now_ns = static_cast<uint64_t>(Simulator::Now().GetNanoSeconds());
+      const uint64_t min_f = tr.min_fct_ns == UINT64_MAX ? 0 : tr.min_fct_ns;
+      AstraSim::CommTrace::instance().record_message(
+          message->trace_msg_id, tr.rank, tr.dataset_id, tr.stream_id,
+          tr.chunk_idx, tr.phase_idx, tr.phase_op, tr.step_idx, tr.nccl_fid,
+          tr.src, tr.dst, tr.pxn_proxy, tr.size_bytes, tr.total_subflows,
+          tr.start_ns, now_ns, min_f, tr.max_fct_ns,
+          format_path_summary(tr.path_counts));
+    }
   }
 
   // Count only the logical sender's bytes at its mode-specific completion point.
@@ -378,10 +606,38 @@ void qp_finish(FILE *fout, Ptr<RdmaQueuePair> q) {
   rdma->m_rdma->DeleteRxQp(q->sip.Get(), q->m_pg, q->sport);
 
   const SubflowKey key{q->sport, sid, did};
+  SubflowTraceInfo st;
+  bool has_trace = false;
+  uint64_t sf_fct_ns = 0;
+  uint64_t sf_standalone_ns = 0;
+  string sf_path_end;
+  if (AstraSim::CommTrace::instance().enabled()) {
+    auto st_it = subflow_traces.find(key);
+    if (st_it != subflow_traces.end()) {
+      st = std::move(st_it->second);
+      subflow_traces.erase(st_it);
+      has_trace = true;
+      sf_fct_ns = static_cast<uint64_t>((Simulator::Now() - q->startTime).GetTimeStep());
+      sf_standalone_ns = compute_standalone_fct(q);
+      sf_path_end = probe_qp_path(sid, did, q->sport, q->dport, st.nic_hint);
+      AstraSim::CommTrace::instance().record_subflow(
+          st.msg_id, st.leg, sid, did, q->sport, q->dport, q->m_size,
+          static_cast<uint64_t>(q->startTime.GetTimeStep()), sf_fct_ns,
+          sf_standalone_ns, st.path_start, sf_path_end);
+    }
+  }
+
   auto pxn = pxn_chunks.find(key);
   if (pxn != pxn_chunks.end()) {
     const PxnChunk chunk = std::move(pxn->second);
     pxn_chunks.erase(pxn);
+    if (has_trace) {
+      auto &tr = chunk.message->trace;
+      tr.total_subflows += 1;
+      if (sf_fct_ns < tr.min_fct_ns) tr.min_fct_ns = sf_fct_ns;
+      if (sf_fct_ns > tr.max_fct_ns) tr.max_fct_ns = sf_fct_ns;
+      tr.path_counts[st.path_start] += 1;
+    }
     finish_pxn_leg(chunk, q->m_size);
     return;
   }
@@ -395,6 +651,12 @@ void qp_finish(FILE *fout, Ptr<RdmaQueuePair> q) {
   subflow_messages.erase(subflow);
   auto &send = pending_sends.at(message_id);
   const int tag = send.tag;
+  if (has_trace) {
+    auto &tr = send.trace;
+    if (sf_fct_ns < tr.min_fct_ns) tr.min_fct_ns = sf_fct_ns;
+    if (sf_fct_ns > tr.max_fct_ns) tr.max_fct_ns = sf_fct_ns;
+    tr.path_counts[st.path_start] += 1;
+  }
   if (q->m_size > send.event.remaining_msg_bytes)
     throw runtime_error("RDMA subflow bytes exceed message size");
   send.event.remaining_msg_bytes -= q->m_size;
@@ -402,6 +664,16 @@ void qp_finish(FILE *fout, Ptr<RdmaQueuePair> q) {
   if (--send.remaining_subflows == 0) {
     if (send.event.remaining_msg_bytes != 0)
       throw runtime_error("RDMA subflow bytes do not sum to message size");
+    if (has_trace) {
+      const auto &tr = send.trace;
+      const uint64_t now_ns = static_cast<uint64_t>(Simulator::Now().GetNanoSeconds());
+      const uint64_t min_f = tr.min_fct_ns == UINT64_MAX ? 0 : tr.min_fct_ns;
+      AstraSim::CommTrace::instance().record_message(
+          st.msg_id, tr.rank, tr.dataset_id, tr.stream_id, tr.chunk_idx,
+          tr.phase_idx, tr.phase_op, tr.step_idx, tr.nccl_fid, tr.src, tr.dst,
+          tr.pxn_proxy, tr.size_bytes, tr.total_subflows, tr.start_ns, now_ns,
+          min_f, tr.max_fct_ns, format_path_summary(tr.path_counts));
+    }
     const MsgEvent event = send.event;
     pending_sends.erase(message_id);
     event.callHandler();

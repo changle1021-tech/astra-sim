@@ -40,9 +40,9 @@ void DataSet::notify_stream_finished(StreamStat* data) {
             Callable* c = notifier->first;
             EventType ev = notifier->second;
             delete notifier;
-            IntData* int_data = new IntData(my_id);
-            int_data->execution_time = finish_tick - creation_tick;
-            c->call(ev, int_data);
+            IntData int_data(my_id);
+            int_data.execution_time = finish_tick - creation_tick;
+            c->call(ev, &int_data);
         }
     }
 }

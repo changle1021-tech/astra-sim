@@ -60,6 +60,33 @@ class Workload : public Callable {
 
     bool is_sleep;
     std::queue<std::string> pending_workloads;
+
+    struct ActiveCollTrace {
+        uint64_t group_seq = 0;
+        uint64_t involved_mask = 0;
+        uint64_t et_node_id = 0;
+        std::string et_node_name;
+        std::string workload_id;
+        uint32_t iteration = 0;
+        std::string comm_type;
+        std::string algo;
+        uint64_t comm_size = 0;
+        uint64_t start_ns = 0;
+    };
+    struct ActiveP2pTrace {
+        int dataset_id = -1;
+        uint64_t p2p_seq = 0;
+        uint64_t et_node_id = 0;
+        std::string et_node_name;
+        std::string workload_id;
+        uint32_t iteration = 0;
+        uint64_t comm_size = 0;
+        uint64_t start_ns = 0;
+    };
+    std::unordered_map<uint64_t, uint64_t> comm_group_seq_by_mask;
+    std::unordered_map<int, ActiveCollTrace> active_coll_traces;
+    std::unordered_map<uint64_t, ActiveP2pTrace> active_p2p_traces;
+    uint64_t p2p_send_seq = 0;
 };
 
 }  // namespace AstraSim

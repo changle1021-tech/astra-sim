@@ -5,6 +5,7 @@ LICENSE file in the root directory of this source tree.
 
 #include "astra-sim/workload/Workload.hh"
 
+#include "astra-sim/common/CommTrace.hh"
 #include "astra-sim/common/Logging.hh"
 #include "astra-sim/system/IntData.hh"
 #include "astra-sim/system/MemEventHandlerData.hh"
@@ -302,18 +303,76 @@ void Workload::issue_comm(shared_ptr<Chakra::ETFeederNode> node) {
             involved_dim.push_back(true);
     }
 
+    auto record_coll_start = [&](DataSet* fp,
+                                 const std::string& comm_type_str,
+                                 const std::string& algo_str) {
+        if (!CommTrace::instance().enabled() || fp == nullptr) return;
+        uint64_t mask = 0;
+        const size_t ndims = sys->physical_dims.size();
+        for (size_t d = 0; d < ndims; ++d) {
+            if (d < involved_dim.size() && involved_dim[d]) {
+                mask |= (uint64_t{1} << d);
+            }
+        }
+        uint64_t seq = comm_group_seq_by_mask[mask]++;
+        ActiveCollTrace tr;
+        tr.group_seq = seq;
+        tr.involved_mask = mask;
+        tr.et_node_id = node->id();
+        tr.et_node_name = node->name();
+        tr.workload_id = CommTrace::extract_workload_id(this->filename);
+        tr.iteration = this->iteration;
+        tr.comm_type = comm_type_str;
+        tr.algo = algo_str;
+        tr.comm_size = node->comm_size();
+        tr.start_ns = Sys::boostedTick();
+        active_coll_traces[fp->my_id] = std::move(tr);
+    };
+
+    auto impl_list_name = [&](const vector<CollectiveImpl*>& impls) -> std::string {
+        for (size_t d = 0; d < impls.size() && d < involved_dim.size(); ++d) {
+            if (!involved_dim[d] || impls[d] == nullptr) continue;
+            switch (impls[d]->type) {
+            case CollectiveImplType::Ring:
+            case CollectiveImplType::OneRing:
+            case CollectiveImplType::HierarchicalRing:
+                return "Ring";
+            case CollectiveImplType::AllToAll:
+                return "AllToAll";
+            case CollectiveImplType::HalvingDoubling:
+            case CollectiveImplType::OneHalvingDoubling:
+                return "HalvingDoubling";
+            case CollectiveImplType::DoubleBinaryTree:
+            case CollectiveImplType::DoubleBinaryTreeLocalAllToAll:
+            case CollectiveImplType::LocalRingNodeA2AGlobalDBT:
+                return "DBT";
+            case CollectiveImplType::Direct:
+            case CollectiveImplType::OneDirect:
+                return "Direct";
+            default:
+                break;
+            }
+        }
+        return "Ring";
+    };
+
     if (!node->is_cpu_op() &&
         (node->type() == ChakraNodeType::COMM_COLL_NODE)) {
         if (node->has_other_attr("custom_impl")) {
             ComType com_type = ComType::All_Reduce;
+            std::string ct_str = "ALL_REDUCE";
             if (node->comm_type() == ChakraCollectiveCommType::ALL_REDUCE) {
                 com_type = ComType::All_Reduce;
+                ct_str = "ALL_REDUCE";
             } else if (node->comm_type() == ChakraCollectiveCommType::ALL_TO_ALL) {
                 com_type = ComType::All_to_All;
+                ct_str = "ALL_TO_ALL";
             } else if (node->comm_type() == ChakraCollectiveCommType::ALL_GATHER) {
                 com_type = ComType::All_Gather;
+                ct_str = "ALL_GATHER";
             } else if (node->comm_type() == ChakraCollectiveCommType::REDUCE_SCATTER) {
                 com_type = ComType::Reduce_Scatter;
+                ct_str = "REDUCE_SCATTER";
             } else {
                 LoggerFactory::get_logger("workload")
                     ->critical("Unsupported collective type for custom_impl");
@@ -327,6 +386,9 @@ void Workload::issue_comm(shared_ptr<Chakra::ETFeederNode> node) {
             collective_comm_node_id_map[fp->my_id] = node->id();
             collective_comm_wrapper_map[fp->my_id] = fp;
             fp->set_notifier(this, EventType::CollectiveCommunicationFinished);
+            auto slash = et_prefix.find_last_of('/');
+            std::string base = (slash == std::string::npos) ? et_prefix : et_prefix.substr(slash + 1);
+            record_coll_start(fp, ct_str, "NCCL:" + base);
         } else if (node->comm_type() == ChakraCollectiveCommType::ALL_REDUCE) {
             DataSet* fp =
                 sys->generate_all_reduce(node->comm_size(), involved_dim,
@@ -334,6 +396,7 @@ void Workload::issue_comm(shared_ptr<Chakra::ETFeederNode> node) {
             collective_comm_node_id_map[fp->my_id] = node->id();
             collective_comm_wrapper_map[fp->my_id] = fp;
             fp->set_notifier(this, EventType::CollectiveCommunicationFinished);
+            record_coll_start(fp, "ALL_REDUCE", impl_list_name(sys->all_reduce_implementation_per_dimension));
 
         } else if (node->comm_type() == ChakraCollectiveCommType::ALL_TO_ALL) {
             DataSet* fp =
@@ -342,6 +405,7 @@ void Workload::issue_comm(shared_ptr<Chakra::ETFeederNode> node) {
             collective_comm_node_id_map[fp->my_id] = node->id();
             collective_comm_wrapper_map[fp->my_id] = fp;
             fp->set_notifier(this, EventType::CollectiveCommunicationFinished);
+            record_coll_start(fp, "ALL_TO_ALL", impl_list_name(sys->all_to_all_implementation_per_dimension));
 
         } else if (node->comm_type() == ChakraCollectiveCommType::ALL_GATHER) {
             DataSet* fp =
@@ -350,6 +414,7 @@ void Workload::issue_comm(shared_ptr<Chakra::ETFeederNode> node) {
             collective_comm_node_id_map[fp->my_id] = node->id();
             collective_comm_wrapper_map[fp->my_id] = fp;
             fp->set_notifier(this, EventType::CollectiveCommunicationFinished);
+            record_coll_start(fp, "ALL_GATHER", impl_list_name(sys->all_gather_implementation_per_dimension));
 
         } else if (node->comm_type() ==
                    ChakraCollectiveCommType::REDUCE_SCATTER) {
@@ -359,6 +424,7 @@ void Workload::issue_comm(shared_ptr<Chakra::ETFeederNode> node) {
             collective_comm_node_id_map[fp->my_id] = node->id();
             collective_comm_wrapper_map[fp->my_id] = fp;
             fp->set_notifier(this, EventType::CollectiveCommunicationFinished);
+            record_coll_start(fp, "REDUCE_SCATTER", impl_list_name(sys->reduce_scatter_implementation_per_dimension));
 
         } else if (node->comm_type() == ChakraCollectiveCommType::BROADCAST) {
             // broadcast colelctive has not been implemented in ASTRA-SIM yet.
@@ -379,12 +445,31 @@ void Workload::issue_comm(shared_ptr<Chakra::ETFeederNode> node) {
                                 // should convert it into nanoseconds
                                 runtime);
             fp->set_notifier(this, EventType::CollectiveCommunicationFinished);
+            record_coll_start(fp, "BROADCAST", "Replay");
         }
     } else if (node->type() == ChakraNodeType::COMM_SEND_NODE) {
         sim_request snd_req;
         snd_req.srcRank = node->comm_src();
         snd_req.dstRank = node->comm_dst();
         snd_req.reqType = UINT8;
+        if (CommTrace::instance().enabled()) {
+            int p2p_ds_id = CommTrace::instance().next_p2p_dataset_id();
+            snd_req.trace_dataset_id = p2p_ds_id;
+            snd_req.trace_chunk_idx = 0;
+            snd_req.trace_phase_idx = 0;
+            snd_req.trace_phase_op = ComType::None;
+            snd_req.trace_step_idx = 0;
+            ActiveP2pTrace pt;
+            pt.dataset_id = p2p_ds_id;
+            pt.p2p_seq = p2p_send_seq++;
+            pt.et_node_id = node->id();
+            pt.et_node_name = node->name();
+            pt.workload_id = CommTrace::extract_workload_id(this->filename);
+            pt.iteration = this->iteration;
+            pt.comm_size = node->comm_size();
+            pt.start_ns = Sys::boostedTick();
+            active_p2p_traces[node->id()] = std::move(pt);
+        }
         SendPacketEventHandlerData* sehd = new SendPacketEventHandlerData;
         sehd->callable = this;
         sehd->wlhd = new WorkloadLayerHandlerData;
@@ -425,7 +510,8 @@ void Workload::call(EventType event, CallData* data) {
     if (event == EventType::CollectiveCommunicationFinished) {
         IntData* int_data = (IntData*)data;
         hw_resource->tics_gpu_comms += int_data->execution_time;
-        uint64_t node_id = collective_comm_node_id_map[int_data->data];
+        uint64_t node_id = collective_comm_node_id_map.at(int_data->data);
+        collective_comm_node_id_map.erase(int_data->data);
         shared_ptr<Chakra::ETFeederNode> node = et_feeder->lookupNode(node_id);
 
         if (sys->trace_enabled) {
@@ -444,6 +530,20 @@ void Workload::call(EventType event, CallData* data) {
       
         // The Dataset class provides statistics that should be used later to dump
         // more statistics in the workload layer
+        if (CommTrace::instance().enabled()) {
+            auto tr_it = active_coll_traces.find(int_data->data);
+            if (tr_it != active_coll_traces.end()) {
+                DataSet* ds = collective_comm_wrapper_map[int_data->data];
+                const auto& tr = tr_it->second;
+                CommTrace::instance().record_collective(
+                    sys->id, "COLL", tr.group_seq, tr.involved_mask,
+                    int_data->data, tr.workload_id, tr.iteration, tr.et_node_id,
+                    tr.et_node_name, tr.comm_type, tr.algo, tr.comm_size,
+                    ds != nullptr ? ds->total_streams : 1, tr.start_ns,
+                    Sys::boostedTick());
+                active_coll_traces.erase(tr_it);
+            }
+        }
         delete collective_comm_wrapper_map[int_data->data];
         collective_comm_wrapper_map.erase(int_data->data);
         et_feeder->removeNode(node_id);
@@ -455,6 +555,19 @@ void Workload::call(EventType event, CallData* data) {
             WorkloadLayerHandlerData* wlhd = (WorkloadLayerHandlerData*)data;
             shared_ptr<Chakra::ETFeederNode> node =
                 et_feeder->lookupNode(wlhd->node_id);
+
+            if (CommTrace::instance().enabled() && event == EventType::PacketSent) {
+                auto pt_it = active_p2p_traces.find(wlhd->node_id);
+                if (pt_it != active_p2p_traces.end()) {
+                    const auto& pt = pt_it->second;
+                    CommTrace::instance().record_collective(
+                        sys->id, "P2P", pt.p2p_seq, 0, pt.dataset_id,
+                        pt.workload_id, pt.iteration, pt.et_node_id,
+                        pt.et_node_name, "P2P_SEND", "P2P", pt.comm_size, 1,
+                        pt.start_ns, Sys::boostedTick());
+                    active_p2p_traces.erase(pt_it);
+                }
+            }
 
             if (sys->trace_enabled) {
                 LoggerFactory::get_logger("workload")
@@ -487,6 +600,7 @@ void Workload::call(EventType event, CallData* data) {
             if (this->et_feeder != nullptr)
                 delete this->et_feeder;
             this->et_feeder = new ETFeeder(next_workload);
+            this->filename = next_workload;
             iteration++;
             is_finished = false;
             // fire next iteration
@@ -528,6 +642,7 @@ void Workload::add_workload(const std::string& new_filename,
             if (managed_sys->workload->et_feeder != nullptr)
                 delete managed_sys->workload->et_feeder;
             managed_sys->workload->et_feeder = new ETFeeder(workload_filename);
+            managed_sys->workload->filename = workload_filename;
             managed_sys->workload->iteration++;
             managed_sys->workload->is_finished = false;
             // fire next iteration
@@ -559,6 +674,7 @@ void Workload::add_workload(const std::string& new_filename,
     if (this->et_feeder != nullptr)
       delete this->et_feeder;
     this->et_feeder = new ETFeeder(workload_filename);
+    this->filename = workload_filename;
     iteration++;
     is_finished = false;
     // fire next iteration

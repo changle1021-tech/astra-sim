@@ -29,6 +29,16 @@ DoubleBinaryTreeAllReduce::DoubleBinaryTreeAllReduce(int id,
 }
 
 void DoubleBinaryTreeAllReduce::run(EventType event, CallData* data) {
+    auto fill_trace = [&](sim_request& req, int sub_phase, ComType op) {
+        req.logical_collective = stream->logical_collective;
+        if (stream->dataset != nullptr) {
+            req.trace_dataset_id = stream->dataset->my_id;
+        }
+        req.trace_chunk_idx = stream->chunk_idx;
+        req.trace_phase_idx = stream->steps_finished * 2 + sub_phase;
+        req.trace_phase_op = op;
+        req.trace_step_idx = stream->next_trace_step(req.trace_phase_idx);
+    };
     if (state == State::Begin && type == BinaryTree::Type::Leaf) {  // leaf.1
         (new PacketBundle(stream->owner, stream, false, false, data_size,
                           MemBus::Transmition::Usual))
@@ -44,6 +54,7 @@ void DoubleBinaryTreeAllReduce::run(EventType event, CallData* data) {
         snd_req.tag = stream->stream_id;
         snd_req.reqType = UINT8;
         snd_req.vnet = this->stream->current_queue_id;
+        fill_trace(snd_req, 0, ComType::Reduce_Scatter);
         stream->owner->front_end_sim_send(0, Sys::dummy_data, data_size, UINT8,
                                           parent, stream->stream_id, &snd_req,
                                           Sys::FrontEndSendRecvType::COLLECTIVE,
@@ -122,6 +133,7 @@ void DoubleBinaryTreeAllReduce::run(EventType event, CallData* data) {
         snd_req.tag = stream->stream_id;
         snd_req.reqType = UINT8;
         snd_req.vnet = this->stream->current_queue_id;
+        fill_trace(snd_req, 0, ComType::Reduce_Scatter);
         stream->owner->front_end_sim_send(0, Sys::dummy_data, data_size, UINT8,
                                           parent, stream->stream_id, &snd_req,
                                           Sys::FrontEndSendRecvType::COLLECTIVE,
@@ -154,16 +166,18 @@ void DoubleBinaryTreeAllReduce::run(EventType event, CallData* data) {
         snd_req.tag = stream->stream_id;
         snd_req.reqType = UINT8;
         snd_req.vnet = this->stream->current_queue_id;
+        fill_trace(snd_req, 1, ComType::All_Gather);
         stream->owner->front_end_sim_send(
             0, Sys::dummy_data, data_size, UINT8, left_child, stream->stream_id,
             &snd_req, Sys::FrontEndSendRecvType::COLLECTIVE, &Sys::handleEvent,
             nullptr);
         sim_request snd_req2;
         snd_req2.srcRank = stream->owner->id;
-        snd_req2.dstRank = left_child;
+        snd_req2.dstRank = right_child;
         snd_req2.tag = stream->stream_id;
         snd_req2.reqType = UINT8;
         snd_req2.vnet = this->stream->current_queue_id;
+        fill_trace(snd_req2, 1, ComType::All_Gather);
         stream->owner->front_end_sim_send(
             0, Sys::dummy_data, data_size, UINT8, right_child,
             stream->stream_id, &snd_req2, Sys::FrontEndSendRecvType::COLLECTIVE,
@@ -202,6 +216,7 @@ void DoubleBinaryTreeAllReduce::run(EventType event, CallData* data) {
         snd_req.tag = stream->stream_id;
         snd_req.reqType = UINT8;
         snd_req.vnet = this->stream->current_queue_id;
+        fill_trace(snd_req, 1, ComType::All_Gather);
         stream->owner->front_end_sim_send(
             0, Sys::dummy_data, data_size, UINT8, only_child_id,
             stream->stream_id, &snd_req, Sys::FrontEndSendRecvType::COLLECTIVE,

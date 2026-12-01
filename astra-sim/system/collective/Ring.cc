@@ -228,6 +228,25 @@ bool Ring::ready() {
     snd_req.reqType = UINT8;
     snd_req.vnet = this->stream->current_queue_id;
     snd_req.logical_collective = stream->logical_collective;
+    if (stream->dataset != nullptr) {
+        snd_req.trace_dataset_id = stream->dataset->my_id;
+    }
+    snd_req.trace_chunk_idx = stream->chunk_idx;
+    int sub_phase = 0;
+    ComType eff_op = comType;
+    if (comType == ComType::All_Reduce) {
+        int half_pkts = (nodes_in_ring - 1) * parallel_reduce;
+        if (total_packets_sent < half_pkts) {
+            eff_op = ComType::Reduce_Scatter;
+            sub_phase = 0;
+        } else {
+            eff_op = ComType::All_Gather;
+            sub_phase = 1;
+        }
+    }
+    snd_req.trace_phase_idx = stream->steps_finished * 2 + sub_phase;
+    snd_req.trace_phase_op = eff_op;
+    snd_req.trace_step_idx = stream->next_trace_step(snd_req.trace_phase_idx);
     stream->owner->front_end_sim_send(
         0, Sys::dummy_data, msg_size, UINT8, packet.preferred_dest,
         stream->stream_id, &snd_req, Sys::FrontEndSendRecvType::COLLECTIVE,

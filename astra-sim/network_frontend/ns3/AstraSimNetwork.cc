@@ -202,7 +202,7 @@ class ASTRASimNetwork : public AstraSim::AstraNetworkAPI {
         int src_id = rank;
 
         // Trigger ns3 to schedule RDMA QP event.
-        send_flow(src_id, dst_id, message_size, msg_handler, fun_arg, tag);
+        send_flow(src_id, dst_id, message_size, msg_handler, fun_arg, tag, request);
         return 0;
     }
 
@@ -295,6 +295,17 @@ bool set_pxn_chunk(const string& value) {
     return true;
 }
 
+bool set_min_subflow_bytes(const string& value) {
+    uint64_t size;
+    const auto end = value.data() + value.size();
+    const auto [parsed, error] = from_chars(value.data(), end, size);
+    if (error != errc{} || parsed != end || size == 0)
+        return false;
+    min_subflow_bytes = size;
+    min_subflow_bytes_explicit = true;
+    return true;
+}
+
 // Read command line arguments.
 void parse_args(int argc, char* argv[]) {
     CommandLine cmd;
@@ -310,6 +321,9 @@ void parse_args(int argc, char* argv[]) {
                  route_policy_file);
     cmd.AddValue("max-subflows", "Maximum subflows per send (1 by default, 0 for all interfaces)",
                  max_subflows);
+    cmd.AddValue("min-subflow-bytes",
+                 "Minimum bytes per subflow before splitting across interfaces (default: max(8192, packet_payload_size))",
+                 MakeCallback(&set_min_subflow_bytes));
     cmd.AddValue("pxn", "Cross-rail forwarding mode (off, sender, receiver; default: off)",
                  MakeCallback(&set_pxn_mode));
     cmd.AddValue("pxn-chunk", "Positive chunk size in bytes (default: 131072)",
@@ -421,6 +435,7 @@ int main(int argc, char* argv[]) {
         return -1;
     }
     Ns3NetworkMonitor monitor(network_configuration, n);
+    AstraSim::CommTrace::instance().configure(network_configuration);
 
     // Tell workload layer to schedule first events.
     for (int i = 0; i < num_npus; i++) {
@@ -592,6 +607,7 @@ int main(int argc, char* argv[]) {
         }
     }
     monitor.Finish();
+    AstraSim::CommTrace::instance().finish();
     fault_injector.Shutdown();
     if (pxn_mode != PxnMode::Off) {
         cout << "PXN " << (pxn_mode == PxnMode::Sender ? "sender" : "receiver")

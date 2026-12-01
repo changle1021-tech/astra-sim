@@ -41,6 +41,15 @@ void ChakraImpl::issue(shared_ptr<Chakra::ETFeederNode> node) {
         snd_req.srcRank = stream->owner->id;
         snd_req.dstRank = node->comm_dst();
         snd_req.reqType = UINT8;
+        snd_req.logical_collective = stream->logical_collective;
+        if (stream->dataset != nullptr) {
+            snd_req.trace_dataset_id = stream->dataset->my_id;
+        }
+        snd_req.trace_chunk_idx = stream->chunk_idx;
+        snd_req.trace_phase_idx = stream->steps_finished;
+        snd_req.trace_phase_op = comType;
+        snd_req.trace_step_idx = stream->next_trace_step(snd_req.trace_phase_idx);
+        snd_req.trace_nccl_fid = static_cast<int>(node->comm_tag());
         SendPacketEventHandlerData* sehd = new SendPacketEventHandlerData;
         sehd->callable = this;
         sehd->wlhd = new WorkloadLayerHandlerData;
