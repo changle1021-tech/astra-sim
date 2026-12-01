@@ -902,7 +902,11 @@ class LLMConverter:
                                 # overstated the transfer by
                                 # (q_dim + 2*kv_dim) / (2*kv_dim) -- 3x for
                                 # Llama-3.1-8B -- and ignored kv_cache_dtype.
-                                if "v_proj" in layers[layer_num].name and layers[layer_num].comm_size > 0:
+                                if (
+                                    "v_proj" in layers[layer_num].name
+                                    or "compressed_cache_write" in layers[layer_num].name
+                                    or "swa_rope_cache" in layers[layer_num].name
+                                ) and layers[layer_num].comm_size > 0:
                                     send_kv_node = self.get_comm_node(
                                         is_send=True,
                                         layer_name="kv_proj",
