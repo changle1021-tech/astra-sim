@@ -12,7 +12,7 @@
 	url = https://github.com/Broadcom/csg-htsim.git
 [submodule "extern/graph_frontend/chakra"]
 	path = extern/graph_frontend/chakra
-	url = https://github.com/casys-kaist/chakra.git
+	url = https://github.com/changle1021-tech/astra-sim.git
 [submodule "extern/network_backend/analytical"]
 	path = extern/network_backend/analytical
 	url = https://github.com/casys-kaist/astra-network-analytical.git
